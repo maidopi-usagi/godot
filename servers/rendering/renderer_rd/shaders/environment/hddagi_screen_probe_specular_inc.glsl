@@ -1,10 +1,12 @@
 #ifdef MODE_SPECULAR_TRACE
-#include "hddagi_specular_surface_inc.glsl"
 
-vec2 sample_spatially_stratified_r2_sequence(uvec2 position, uint frame_index, uint stream) {
+vec2 sample_spatially_stratified_r2_sequence(uvec2 position, uint frame_index, uint stream, bool dynamic_surface) {
 	uvec2 cell = position >> 1u;
 	uint lane = (position.x & 1u) | ((position.y & 1u) << 1u);
-	lane ^= hash_uvec3(uvec3(cell, frame_index ^ stream)) & 3u;
+	// Give every dynamic pixel one sample from each stratum in four frames.
+	uint scramble_frame = dynamic_surface ? frame_index >> 2u : frame_index;
+	uint phase = dynamic_surface ? frame_index & 3u : 0u;
+	lane ^= (hash_uvec3(uvec3(cell, scramble_frame ^ stream)) ^ phase) & 3u;
 	vec2 stratum = vec2(lane & 1u, lane >> 1u);
 	vec2 in_stratum = sample_temporally_permuted_r2_sequence(cell, frame_index, stream);
 	return (stratum + in_stratum) * 0.5;
@@ -41,7 +43,7 @@ vec3 sample_bounded_ggx_vndf_reflection(vec3 view_local, float alpha, vec2 rando
 
 const float SPECULAR_INVALID_VIEW_Z = 65505.0;
 
-bool specular_load_full_resolution_surface(ivec2 screen_position, bool reflective_only, out float r_depth, out vec3 r_normal, out float r_roughness, out bool r_dynamic) {
+bool specular_load_surface(ivec2 screen_position, bool reflective_only, out float r_depth, out vec3 r_normal, out float r_roughness, out bool r_dynamic) {
 	vec4 normal_roughness = texelFetch(sampler2D(detail_normal_roughness_buffer, linear_sampler), screen_position, 0);
 	r_dynamic = normal_roughness.w > 0.5;
 	float encoded_roughness = r_dynamic ? 1.0 - normal_roughness.w : normal_roughness.w;
@@ -54,102 +56,6 @@ bool specular_load_full_resolution_surface(ivec2 screen_position, bool reflectiv
 		return false;
 	}
 	return decode_normal(normal_roughness.xyz, r_normal);
-}
-
-bool specular_load_compatible_roughness(ivec2 screen_position, vec3 selected_view, vec3 selected_normal, bool selected_dynamic, out float r_roughness) {
-	float tap_depth;
-	vec3 tap_normal;
-	bool tap_dynamic;
-	if (!specular_load_full_resolution_surface(screen_position, false, tap_depth, tap_normal, r_roughness, tap_dynamic) || tap_dynamic != selected_dynamic ||
-			r_roughness < 0.001 || r_roughness >= params.specular_tuning.y || dot(tap_normal, selected_normal) <= 0.95) {
-		return false;
-	}
-	vec2 tap_uv = (vec2(screen_position) + 0.5) / vec2(params.screen_size);
-	vec3 tap_view = compute_view_position(vec3(tap_uv, tap_depth));
-	if (any(isnan(tap_view)) || any(isinf(tap_view))) {
-		return false;
-	}
-	float plane_distance = abs(dot(tap_view - selected_view, selected_normal));
-	float plane_tolerance = 0.01 + 0.0025 * abs(selected_view.z);
-	return !isnan(plane_distance) && !isinf(plane_distance) && plane_distance <= plane_tolerance;
-}
-
-bool specular_select_full_resolution_surface(ivec2 output_position, ivec2 output_size, out ivec2 r_screen_position, out float r_depth, out vec3 r_normal, out float r_roughness, out bool r_dynamic) {
-	if (all(equal(output_size, params.screen_size))) {
-		r_screen_position = output_position;
-		return specular_load_full_resolution_surface(output_position, true, r_depth, r_normal, r_roughness, r_dynamic);
-	}
-	ivec2 footprint_begin = specular_footprint_begin(output_position, output_size, params.screen_size);
-	ivec2 footprint_end = ((output_position + ivec2(1)) * params.screen_size + output_size - ivec2(1)) / output_size;
-	footprint_begin = clamp(footprint_begin, ivec2(0), params.screen_size - ivec2(1));
-	footprint_end = clamp(footprint_end, footprint_begin + ivec2(1), params.screen_size);
-	r_screen_position = (footprint_begin + footprint_end - ivec2(1)) / 2;
-	r_depth = 0.0;
-	r_normal = vec3(0.0, 0.0, 1.0);
-	r_roughness = 1.0;
-	r_dynamic = false;
-	bool found_surface = false;
-	float best_stable_distance_squared = 1e30;
-	vec2 stable_resolve_uv = (vec2(output_position) + 0.5) / vec2(output_size);
-	for (int y = footprint_begin.y; y < footprint_end.y; y++) {
-		for (int x = footprint_begin.x; x < footprint_end.x; x++) {
-			ivec2 candidate_position = ivec2(x, y);
-			float candidate_depth;
-			vec3 candidate_normal;
-			float candidate_roughness;
-			bool candidate_dynamic;
-			if (!specular_load_full_resolution_surface(candidate_position, false, candidate_depth, candidate_normal, candidate_roughness, candidate_dynamic)) {
-				continue;
-			}
-			vec2 candidate_uv = (vec2(candidate_position) + 0.5) / vec2(params.screen_size);
-			vec2 stable_uv = candidate_uv - scene_data.taa_jitter_uv.xy;
-			vec2 stable_delta = (stable_uv - stable_resolve_uv) * vec2(output_size);
-			float stable_distance_squared = dot(stable_delta, stable_delta);
-			bool closer_to_stable_center = stable_distance_squared < best_stable_distance_squared - 1e-6;
-			bool stable_distance_tie = abs(stable_distance_squared - best_stable_distance_squared) <= 1e-6;
-			if (!found_surface || closer_to_stable_center || (stable_distance_tie && candidate_depth > r_depth)) {
-				found_surface = true;
-				best_stable_distance_squared = stable_distance_squared;
-				r_screen_position = candidate_position;
-				r_depth = candidate_depth;
-				r_normal = candidate_normal;
-				r_roughness = candidate_roughness;
-				r_dynamic = candidate_dynamic;
-			}
-		}
-	}
-	if (found_surface && !r_dynamic && r_roughness >= 0.001 && r_roughness < params.specular_tuning.y) {
-		vec2 stable_raster_uv = stable_resolve_uv + scene_data.taa_jitter_uv.xy;
-		vec2 selected_uv = (vec2(r_screen_position) + 0.5) / vec2(params.screen_size);
-		vec3 selected_view = compute_view_position(vec3(selected_uv, r_depth));
-		if (!any(isnan(selected_view)) && !any(isinf(selected_view)) && !any(isnan(stable_raster_uv)) && !any(isinf(stable_raster_uv))) {
-			vec2 stable_texel = stable_raster_uv * vec2(params.screen_size) - 0.5;
-			ivec2 tap_base = ivec2(floor(stable_texel));
-			vec2 tap_fraction = fract(stable_texel);
-			float roughness_sum = 0.0;
-			float weight_sum = 0.0;
-			for (int y = 0; y < 2; y++) {
-				for (int x = 0; x < 2; x++) {
-					ivec2 tap_position = tap_base + ivec2(x, y);
-					vec2 axis_weight = mix(vec2(1.0) - tap_fraction, tap_fraction, bvec2(x != 0, y != 0));
-					float tap_weight = axis_weight.x * axis_weight.y;
-					float tap_roughness = r_roughness;
-					if (!(tap_weight > 0.0) || any(lessThan(tap_position, ivec2(0))) || any(greaterThanEqual(tap_position, params.screen_size))) {
-						continue;
-					}
-					if (any(notEqual(tap_position, r_screen_position)) && !specular_load_compatible_roughness(tap_position, selected_view, r_normal, r_dynamic, tap_roughness)) {
-						continue;
-					}
-					roughness_sum += tap_roughness * tap_weight;
-					weight_sum += tap_weight;
-				}
-			}
-			if (weight_sum > 1e-5 && !isnan(roughness_sum) && !isinf(roughness_sum)) {
-				r_roughness = clamp(roughness_sum / weight_sum, 0.0, 1.0);
-			}
-		}
-	}
-	return found_surface;
 }
 
 bool specular_clip_to_uv(vec4 clip_position, out vec2 r_uv) {
@@ -181,7 +87,7 @@ float specular_reconnect_world_hit(vec3 origin, vec3 direction, float hit_distan
 	vec3 normal;
 	float roughness;
 	bool dynamic;
-	if (!specular_load_full_resolution_surface(pixel, false, depth, normal, roughness, dynamic)) {
+	if (!specular_load_surface(pixel, false, depth, normal, roughness, dynamic)) {
 		return 0.0;
 	}
 	vec3 surface = compute_view_position(vec3((vec2(pixel) + 0.5) / size, depth));
@@ -217,6 +123,34 @@ float specular_reconnect_world_hit(vec3 origin, vec3 direction, float hit_distan
 	r_border_distance = length((anchor_uv - uv) * size);
 	float offset = max(r_border_distance / border_width, length(visible - endpoint) / (4.0 * cell_size));
 	return 1.0 - smoothstep(0.0, 1.0, offset);
+}
+
+float specular_contact_confidence(vec3 origin, vec3 direction, vec3 endpoint, vec3 endpoint_normal) {
+	mat4 projection = scene_data.projection[params.view_index];
+	float pixel_scale = projection[3][3] == 1.0 ? 1.0 : abs(origin.z);
+	float pixel_size = 2.0 * pixel_scale / (abs(projection[1][1]) * float(params.screen_size.y));
+	float contact_range = max(0.16, 18.0 * pixel_size);
+	vec3 hit_offset = endpoint - origin;
+	float ray_distance = dot(hit_offset, direction);
+	if (ray_distance >= contact_range) {
+		return 1.0;
+	}
+
+	// The traversal thickness can accept a near hit even when the ray misses its surface.
+	float incidence = -dot(direction, endpoint_normal);
+	float plane_distance = -dot(hit_offset, endpoint_normal) / incidence;
+	float receiver_exclusion = specular_receiver_exclusion(origin.z);
+	vec3 screen_intersection;
+	vec3 screen_endpoint;
+	float confidence = 0.0;
+	if (plane_distance > receiver_exclusion && detail_trace_project(origin + direction * plane_distance, screen_intersection) &&
+			detail_trace_project(endpoint, screen_endpoint)) {
+		float pixel_error = length((screen_intersection.xy - screen_endpoint.xy) * vec2(params.screen_size));
+		float coverage = 1.0 - smoothstep(0.75, 1.75, pixel_error);
+		float separation = smoothstep(receiver_exclusion, receiver_exclusion + max(0.005, pixel_size), plane_distance);
+		confidence = coverage * separation * smoothstep(0.02, 0.15, incidence);
+	}
+	return mix(confidence, 1.0, smoothstep(contact_range * 0.35, contact_range, ray_distance));
 }
 
 float specular_sample_screen_radiance(vec3 current_view, bool reconnected, float border_distance, out vec3 r_radiance) {
@@ -313,10 +247,10 @@ void specular_clear_surface(ivec2 pixel) {
 	imageStore(specular_view_z_output, pixel, vec4(SPECULAR_INVALID_VIEW_Z));
 }
 
-void specular_store_guides(ivec2 output_position, ivec2 screen_position, bool dynamic_surface, vec3 view_position, vec3 view_normal, float roughness, bool screen_radiance_used) {
+void specular_store_guides(ivec2 output_position, bool dynamic_surface, vec3 view_position, vec3 view_normal, float roughness, bool screen_radiance_used) {
 	vec3 world_normal = mat3(scene_data.cam_transform) * view_normal;
 	bool dynamic = dynamic_surface && (params.flags & SCREEN_PROBE_FLAG_DIRECTIONAL_MOTION_VALID) != 0u;
-	float view_z = specular_pack_view_z(abs(view_position.z), dynamic, output_position, imageSize(specular_view_z_output), screen_position, params.screen_size);
+	float view_z = dynamic ? -abs(view_position.z) : abs(view_position.z);
 	imageStore(specular_normal_roughness_output, output_position, specular_pack_normal_roughness(world_normal, roughness, screen_radiance_used));
 	imageStore(specular_view_z_output, output_position, vec4(view_z));
 }
@@ -328,17 +262,16 @@ void specular_trace_main() {
 		return;
 	}
 
-	ivec2 screen_position = ivec2(0);
 	float origin_depth;
 	vec3 origin_normal;
 	float roughness;
 	bool dynamic_surface;
-	if (!specular_select_full_resolution_surface(output_position, output_size, screen_position, origin_depth, origin_normal, roughness, dynamic_surface) || roughness >= params.specular_tuning.y) {
+	if (!specular_load_surface(output_position, true, origin_depth, origin_normal, roughness, dynamic_surface)) {
 		specular_clear_surface(output_position);
 		return;
 	}
 
-	vec2 origin_uv = (vec2(screen_position) + 0.5) / vec2(params.screen_size);
+	vec2 origin_uv = (vec2(output_position) + 0.5) / vec2(params.screen_size);
 	vec3 view_position = compute_view_position(vec3(origin_uv, origin_depth));
 	vec3 eye_to_surface = view_position - params.specular_eye_offset_exposure.xyz;
 	float eye_distance_squared = dot(eye_to_surface, eye_to_surface);
@@ -356,13 +289,12 @@ void specular_trace_main() {
 		view_local.z = max(view_local.z, 1e-5);
 		view_local = normalize(view_local);
 		uint specular_stream = 0x53504543u ^ (params.view_index * 0x9e3779b9u);
-		bool spatial_stratification = all(equal(output_size, params.screen_size));
 		vec3 ray_local = vec3(0.0);
 		bool valid_ray = false;
 		float alpha = max(roughness * roughness, params.specular_tuning.w);
 		for (uint attempt = 0u; attempt < 8u; attempt++) {
 			uint attempt_stream = specular_stream ^ (attempt * 0x85ebca6bu);
-			vec2 random_sample = spatial_stratification ? sample_spatially_stratified_r2_sequence(uvec2(output_position), params.frame_index, attempt_stream) : sample_temporally_permuted_r2_sequence(uvec2(output_position), params.frame_index, attempt_stream);
+			vec2 random_sample = sample_spatially_stratified_r2_sequence(uvec2(output_position), params.frame_index, attempt_stream, dynamic_surface);
 			random_sample.y *= 0.9;
 			ray_local = sample_bounded_ggx_vndf_reflection(view_local, alpha, random_sample);
 			valid_ray = ray_local.z > 1e-5 && !any(isnan(ray_local)) && !any(isinf(ray_local));
@@ -372,7 +304,7 @@ void specular_trace_main() {
 		}
 		if (!valid_ray) {
 			imageStore(raw_radiance_output, output_position, vec4(0.0));
-			specular_store_guides(output_position, screen_position, dynamic_surface, view_position, origin_normal, roughness, false);
+			specular_store_guides(output_position, dynamic_surface, view_position, origin_normal, roughness, false);
 			return;
 		}
 		ray_direction = normalize(tangent_frame * ray_local);
@@ -386,9 +318,12 @@ void specular_trace_main() {
 		vec3 endpoint;
 		vec3 endpoint_normal;
 		if (trace_screen_detail(view_position, ray_direction, SCREEN_PROBE_SPECULAR_DETAIL_TRACE_MAX_DISTANCE, endpoint, endpoint_normal)) {
-			screen_weight = specular_sample_screen_radiance(endpoint, false, 0.0, screen_radiance);
-			if (screen_weight > 0.0) {
-				screen_distance = length(endpoint - view_position);
+			float confidence = dynamic_surface ? specular_contact_confidence(view_position, ray_direction, endpoint, endpoint_normal) : 1.0;
+			if (confidence > 1e-4) {
+				screen_weight = confidence * specular_sample_screen_radiance(endpoint, false, 0.0, screen_radiance);
+				if (screen_weight > 0.0) {
+					screen_distance = length(endpoint - view_position);
+				}
 			}
 		}
 	}
@@ -399,7 +334,7 @@ void specular_trace_main() {
 		vec3 world_radiance;
 		float world_distance;
 		float cell_size;
-		if (trace_hddagi_radiance(screen_position, origin_depth, origin_normal, ray_direction, world_radiance, world_distance, cell_size)) {
+		if (trace_hddagi_radiance(output_position, origin_depth, origin_normal, ray_direction, world_radiance, world_distance, cell_size)) {
 			vec3 sample_position;
 			float refined_distance;
 			float border_distance;
@@ -420,7 +355,7 @@ void specular_trace_main() {
 		traced_radiance = mix(world_radiance * hddagi.energy, screen_radiance, screen_weight);
 		hit_distance = screen_weight >= 0.5 ? screen_distance : world_distance;
 	}
-	specular_store_guides(output_position, screen_position, dynamic_surface, view_position, origin_normal, roughness, screen_weight >= 0.5);
+	specular_store_guides(output_position, dynamic_surface, view_position, origin_normal, roughness, screen_weight >= 0.5);
 
 	vec4 radiance_hit_distance = vec4(traced_radiance, hit_distance);
 	if (any(isnan(radiance_hit_distance)) || any(isinf(radiance_hit_distance))) {

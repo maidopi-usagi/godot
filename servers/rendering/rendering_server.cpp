@@ -3833,6 +3833,7 @@ void RenderingServer::init() {
 #endif
 
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/frames_to_converge", PROPERTY_HINT_ENUM, "6 (Low Memory),12,18,24,32 (High Memory)"), 1);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/quality", PROPERTY_HINT_ENUM, "Performance,Balanced,Quality"), 1);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/frames_to_update_lights", PROPERTY_HINT_ENUM, "16 (Fast):4,8 (Fast):3,4 (Average):2,2 (Slow):1,1 (Slow):0"), 2);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/frames_to_update_inactive_probes", PROPERTY_HINT_ENUM, "8 (Fast):3,4 (Fast):2,2 (Average):1,1 (Slow):0"), 3);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/reflection_quality", PROPERTY_HINT_ENUM, "Disabled (Fastest):2,Probe Only (Fast):1,Full Trace (Slow):0"), 0);
@@ -3845,7 +3846,6 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_candidate_count", PROPERTY_HINT_RANGE, "1,8,1"), 1);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_spacing", PROPERTY_HINT_RANGE, "16,32,1"), 16);
 	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_directional_adaptive", false);
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_denoiser_quality", PROPERTY_HINT_ENUM, "Low (Fast),Medium (Average),High (Slow)"), 2);
 	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_detail_trace", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_detail_trace_quality", PROPERTY_HINT_ENUM, "Performance (Fast):2,Balanced (Average):1,High (Slow):0"), 0);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_diffuse_max_history_frames", PROPERTY_HINT_RANGE, "1,255,1"), 64);

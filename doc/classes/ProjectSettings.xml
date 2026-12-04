@@ -3095,7 +3095,7 @@
 			[b]Note:[/b] This setting only works on Windows, as threaded optimization is disabled by default on other platforms.
 		</member>
 		<member name="rendering/global_illumination/gi/use_half_resolution" type="bool" setter="" getter="" default="false" keywords="size">
-			If [code]true[/code], renders [VoxelGI] and Dynamic GI ([member Environment.dynamic_gi_enabled]) buffers at halved resolution (e.g. 960×540 when the viewport size is 1920×1080). This improves performance significantly when VoxelGI or Dynamic GI is enabled, at the cost of artifacts that may be visible on polygon edges. The loss in quality becomes less noticeable as the viewport resolution increases. [LightmapGI] rendering is not affected by this setting.
+			If [code]true[/code], renders [VoxelGI] at half the width and height, improving performance at the cost of possible artifacts near edges. This setting is ignored when Dynamic GI ([member Environment.dynamic_gi_enabled]) is enabled, including when combined with [VoxelGI]. Use [member rendering/global_illumination/hddagi/quality] to control Dynamic GI. [LightmapGI] is unaffected.
 			[b]Note:[/b] This property is only read when the project starts. To set half-resolution GI at run-time, call [method RenderingServer.gi_set_use_half_resolution] instead.
 		</member>
 		<member name="rendering/global_illumination/hddagi/fast_light_updates" type="bool" setter="" getter="" default="true">
@@ -3117,6 +3117,12 @@
 		<member name="rendering/global_illumination/hddagi/light_region_culling" type="bool" setter="" getter="" default="true">
 			Culls dynamic lights per voxel region when a cascade contains at least eight lights. The mask is rebuilt when the cascade moves or its dynamic light data changes.
 		</member>
+		<member name="rendering/global_illumination/hddagi/quality" type="int" setter="" getter="" default="1">
+			Controls diffuse screen probe sampling and filtering in Dynamic GI ([member Environment.dynamic_gi_enabled]). Resolutions are relative to the viewport's internal 3D resolution. Probe spacing and GGX reflection quality are unchanged.
+			[b]Performance[/b] ([code]0[/code]) computes diffuse lighting at one quarter of the width and height. With one candidate and sufficient temporal history, it interleaves probe directions across four frames.
+			[b]Balanced[/b] ([code]1[/code]) samples the full set of directions and computes diffuse lighting at half the width and height. Both reduced resolutions use depth and normals to reconstruct full-resolution lighting.
+			[b]Quality[/b] ([code]2[/code]) samples the full set of directions and computes diffuse lighting at full resolution. This preserves fine surface detail at a higher GPU and memory cost.
+		</member>
 		<member name="rendering/global_illumination/hddagi/reflection_half_resolution" type="bool" setter="" getter="" default="false">
 			Shares legacy HDDAGI reflection traces across continuous 2×2 surface blocks at the current GI resolution. Mirrors, silhouettes and roughness boundaries keep individual traces. Applies to full-trace reflection quality without VRS or mixed VoxelGI.
 		</member>
@@ -3124,10 +3130,7 @@
 			Controls the legacy HDDAGI receiver reflections independently of diffuse GI. [code]0[/code] traces glossy reflections and uses probes for rough surfaces. [code]1[/code] uses world probes for all roughness values, reducing cost and sharp detail. [code]2[/code] disables this reflection contribution, allowing other environment reflection sources to remain visible.
 		</member>
 		<member name="rendering/global_illumination/hddagi/screen_probe_candidate_count" type="int" setter="" getter="" default="1">
-			Scales the ray budget for diffuse screen probes. Uniform sampling traces this many rays per direction. Importance sampling distributes the budget across directions based on their contribution. Higher values can reduce noise at a higher GPU cost.
-		</member>
-		<member name="rendering/global_illumination/hddagi/screen_probe_denoiser_quality" type="int" setter="" getter="" default="2">
-			Controls SVGF quality for screen probe diffuse lighting and GGX reflections. Higher values reduce noise at higher GPU cost.
+			Scales the ray budget for diffuse screen probes. Uniform sampling traces this many rays per active direction. In Performance mode with one candidate, temporal filtering can interleave the directions across four frames. Importance sampling distributes the budget across directions based on their contribution. Higher values can reduce noise at a higher GPU cost.
 		</member>
 		<member name="rendering/global_illumination/hddagi/screen_probe_detail_trace" type="bool" setter="" getter="" default="false">
 			Uses visible screen-space geometry for short-range detail tracing.
@@ -3154,7 +3157,7 @@
 			Maximum distance in meters at which visible surfaces contribute to [member rendering/global_illumination/hddagi/screen_probe_short_range_ao].
 		</member>
 		<member name="rendering/global_illumination/hddagi/screen_probe_spacing" type="int" setter="" getter="" default="16">
-			Distance between diffuse screen probes in GI buffer pixels. Higher values trace fewer probes and can reduce indirect lighting detail. Enabling [member rendering/global_illumination/gi/use_half_resolution] increases the distance between probes on screen. Diffuse resolve and denoising run at the viewport's internal 3D resolution.
+			Distance between diffuse screen probes in pixels at the viewport's internal 3D resolution. Higher values trace fewer probes and can reduce indirect lighting detail. See [member rendering/global_illumination/hddagi/quality] for the diffuse buffer resolution.
 		</member>
 		<member name="rendering/global_illumination/hddagi/screen_probe_specular_max_history_frames" type="int" setter="" getter="" default="64">
 			Maximum effective frame count for per-pixel SVGF accumulation of GGX reflections, from 1 to 255.

@@ -52,6 +52,12 @@ static constexpr float SCREEN_PROBE_SPECULAR_MIN_GGX_ALPHA = 0.001f;
 
 namespace {
 
+enum HDDAGIQuality {
+	HDDAGI_QUALITY_PERFORMANCE,
+	HDDAGI_QUALITY_BALANCED,
+	HDDAGI_QUALITY_HIGH,
+};
+
 struct ScreenProbeTexture {
 	StringName name;
 	RD::DataFormat format;
@@ -120,13 +126,14 @@ void GI::disable_hddagi_screen_probes(Ref<RenderSceneBuffersRD> p_render_buffers
 	hddagi->screen_probe_history_initialized = false;
 }
 
-void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const RID *p_normal_roughness_slices, const RID *p_hiz_slices, const RID *p_previous_screen_color_slices, const RID *p_previous_screen_depth_slices, bool p_previous_screen_color_valid, Size2i p_hiz_size, uint32_t p_hiz_mip_count, bool p_detail_trace, Size2i p_gi_size, float p_exposure_normalization, float p_ibl_exposure_normalization, float p_normal_bias) {
+void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const RID *p_normal_roughness_slices, const RID *p_hiz_slices, const RID *p_previous_screen_color_slices, const RID *p_previous_screen_depth_slices, bool p_previous_screen_color_valid, Size2i p_hiz_size, uint32_t p_hiz_mip_count, bool p_detail_trace, float p_exposure_normalization, float p_ibl_exposure_normalization, float p_normal_bias) {
 	const Ref<RenderSceneBuffersRD> &render_buffers = p_render_data->render_buffers;
 	const RenderSceneDataRD *camera = p_render_data->scene_data;
 	const uint32_t view_count = camera->view_count;
+	const Size2i internal_size = render_buffers->get_internal_size();
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	if (view_count == 0 || view_count > RendererSceneRender::MAX_RENDER_VIEWS || p_gi_size.x <= 0 || p_gi_size.y <= 0 || p_normal_roughness_slices == nullptr) {
+	if (view_count == 0 || view_count > RendererSceneRender::MAX_RENDER_VIEWS || internal_size.x <= 0 || internal_size.y <= 0 || p_normal_roughness_slices == nullptr) {
 		disable_hddagi_screen_probes(render_buffers);
 		ERR_FAIL_MSG("HDDAGI screen probes require valid render data for one or two views.");
 	}
@@ -156,10 +163,9 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		return;
 	}
 
-	const Size2i internal_size = render_buffers->get_internal_size();
 	const bool uniform_placement_jitter = GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_uniform_placement_jitter");
 	const int probe_size = CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/screen_probe_spacing"), 16, 32);
-	const Size2i probe_atlas_size((p_gi_size.x + probe_size - 1) / probe_size, (p_gi_size.y + probe_size - 1) / probe_size);
+	const Size2i probe_atlas_size((internal_size.x + probe_size - 1) / probe_size, (internal_size.y + probe_size - 1) / probe_size);
 	const uint64_t maximum_texture_size = rd->limit_get(RD::LIMIT_MAX_TEXTURE_SIZE_2D);
 	const uint32_t adaptive_capacity = uint32_t(probe_atlas_size.x * probe_atlas_size.y) / 2;
 	const int adaptive_rows = (adaptive_capacity + probe_atlas_size.x - 1) / probe_atlas_size.x;
@@ -173,6 +179,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		WARN_PRINT_ONCE("HDDAGI Directional Gather exceeds the RenderingDevice texture size limit.");
 		return;
 	}
+	const int max_diffuse_history = GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/screen_probe_diffuse_max_history_frames");
 	const uint32_t candidate_count = CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/screen_probe_candidate_count"), 1, 8);
 	const auto reproject_mode = adaptive ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_REPROJECT_ADAPTIVE : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_REPROJECT;
 	const auto uniform_trace_mode = candidate_count > 1 ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE_MULTISAMPLE : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE;
@@ -191,10 +198,12 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		disable_hddagi_screen_probes(render_buffers);
 		return;
 	}
-	const Size2i resolve_size = (internal_size + Size2i(1, 1)) / 2;
+	const int quality = CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/quality"), int(HDDAGI_QUALITY_PERFORMANCE), int(HDDAGI_QUALITY_HIGH));
+	const uint32_t diffuse_shift = quality == HDDAGI_QUALITY_PERFORMANCE ? 2u : (quality == HDDAGI_QUALITY_BALANCED ? 1u : 0u);
+	const int stride = 1 << diffuse_shift;
+	const Size2i resolve_size = (internal_size + Size2i(stride - 1, stride - 1)) / stride;
 	const uint32_t detail_trace_quality = uint32_t(CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/screen_probe_detail_trace_quality"), 0, 2));
 	const uint32_t detail_trace_quality_flags = detail_trace_quality << HDDAGIShader::ScreenProbePushConstant::FLAG_DETAIL_TRACE_QUALITY_SHIFT;
-	const HDDAGIScreenProbeSVGF::Quality svgf_quality = static_cast<HDDAGIScreenProbeSVGF::Quality>(CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/screen_probe_denoiser_quality"), 0, int(HDDAGIScreenProbeSVGF::QUALITY_MAX) - 1));
 
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
@@ -311,6 +320,8 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	configuration = hash_murmur3_one_32(probe_size, configuration);
 	configuration = hash_murmur3_one_32(adaptive, configuration);
 	configuration = hash_murmur3_one_32(candidate_count, configuration);
+	configuration = hash_murmur3_one_32(quality, configuration);
+	configuration = hash_murmur3_one_32(max_diffuse_history >= 4 ? 1u : 0u, configuration);
 	configuration = hash_murmur3_one_32(uniform_placement_jitter ? 1u : 0u, configuration);
 	configuration = hash_murmur3_one_32(detail_trace ? 1u : 0u, configuration);
 	configuration = hash_murmur3_one_32(detail_trace_quality, configuration);
@@ -423,10 +434,10 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	bool specular_resources_recreated = false;
 	if (specular_reflections) {
 		const ScreenProbeTexture textures[] = {
-			{ RB_TEX_HDDAGI_SPECULAR_RAW, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, p_gi_size, view_count },
-			{ RB_TEX_HDDAGI_SPECULAR_NORMAL_ROUGHNESS, RD::DATA_FORMAT_R8G8B8A8_UNORM, p_gi_size, view_count },
-			{ RB_TEX_HDDAGI_SPECULAR_VIEW_Z, RD::DATA_FORMAT_R32_SFLOAT, p_gi_size, history_layers },
-			{ RB_TEX_HDDAGI_SPECULAR_DENOISED, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, p_gi_size, view_count },
+			{ RB_TEX_HDDAGI_SPECULAR_RAW, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, internal_size, view_count },
+			{ RB_TEX_HDDAGI_SPECULAR_NORMAL_ROUGHNESS, RD::DATA_FORMAT_R8G8B8A8_UNORM, internal_size, view_count },
+			{ RB_TEX_HDDAGI_SPECULAR_VIEW_Z, RD::DATA_FORMAT_R32_SFLOAT, internal_size, history_layers },
+			{ RB_TEX_HDDAGI_SPECULAR_DENOISED, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, internal_size, view_count },
 		};
 		specular_resources_recreated = !screen_probe_textures_match(render_buffers, RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, textures);
 		if (specular_resources_recreated) {
@@ -442,7 +453,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		rbgi->screen_probe_specular_svgf.clear();
 	}
 	const bool history_configuration_valid = !resources_recreated &&
-			hddagi->screen_probe_history_gi_size == p_gi_size && hddagi->screen_probe_history_screen_size == internal_size &&
+			hddagi->screen_probe_history_screen_size == internal_size &&
 			hddagi->screen_probe_history_view_count == view_count && hddagi->screen_probe_history_configuration == configuration;
 	const bool camera_history_valid = hddagi->screen_probe_history_initialized && !camera_cut;
 	const HDDAGIShader::ScreenProbeMode raw_apply_mode = short_range_ao ? HDDAGIShader::SCREEN_PROBE_MODE_APPLY_AO : HDDAGIShader::SCREEN_PROBE_MODE_APPLY;
@@ -499,8 +510,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Scene Upload End");
 
 	HDDAGIShader::ScreenProbePushConstant push_constant = {};
-	push_constant.gi_size[0] = p_gi_size.x;
-	push_constant.gi_size[1] = p_gi_size.y;
+	push_constant.diffuse_shift = diffuse_shift;
 	push_constant.screen_size[0] = internal_size.x;
 	push_constant.screen_size[1] = internal_size.y;
 	push_constant.probe_size = probe_size;
@@ -644,6 +654,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 21, reprojection),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 22, weights),
 			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 23, previous_directional_lighting_response),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 29, receiver_geometry),
 		};
 		if (adaptive) {
 			reproject_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, previous_adaptive_tiles));
@@ -834,9 +845,13 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		return (p_size + Size2i(7, 7)) / 8;
 	};
 
+	const bool interleaved = quality == HDDAGI_QUALITY_PERFORMANCE && candidate_count == 1 && svgf_active && svgf_history_valid && history_sequence >= 4 && max_diffuse_history >= 4;
 	for (uint32_t v = 0; v < view_count; v++) {
 		push_constant.flags = view_flags[v];
 		push_constant.view_index = v;
+		if (interleaved) {
+			push_constant.flags |= HDDAGIShader::ScreenProbePushConstant::FLAG_INTERLEAVED_DIRECTIONS;
+		}
 
 		RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Surface");
 		dispatch_probes(HDDAGIShader::SCREEN_PROBE_MODE_SURFACE, surface_sets[v], probe_atlas_size, push_constant);
@@ -855,8 +870,11 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		}
 
 		RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Trace");
-		const int tile = combined_trace ? 1 : (guided ? 2 : 4);
-		const Size2i trace_groups = ((physical_probe_size + Size2i(tile - 1, tile - 1)) / tile) * tile;
+		const int tile = combined_trace ? 1 : (guided && !interleaved ? 2 : 4);
+		Size2i trace_groups = ((physical_probe_size + Size2i(tile - 1, tile - 1)) / tile) * tile;
+		if (interleaved) {
+			trace_groups.y /= 4;
+		}
 		dispatch_probes(directional_trace_mode, directional_trace_sets[v], trace_groups, push_constant, directional_trace_sky_sets[v]);
 		if (!combined_trace) {
 			RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Accumulate");
@@ -891,8 +909,9 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			svgf_frame.taa_jitter = camera->taa_jitter;
 			svgf_frame.previous_taa_jitter = svgf_history_valid ? hddagi->screen_probe_previous_taa_jitter : camera->taa_jitter;
 			svgf_frame.size = resolve_size;
-			svgf_frame.quality = svgf_quality;
+			svgf_frame.diffuse_shift = diffuse_shift;
 			svgf_frame.history_valid = svgf_history_valid;
+			svgf_frame.interleaved = interleaved;
 
 			HDDAGIScreenProbeSVGF::Resources svgf_resources;
 			svgf_resources.motion_vectors = view_velocity[v];
@@ -938,7 +957,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			rd->compute_list_bind_uniform_set(compute_list, specular_trace_sets[v], 0);
 			rd->compute_list_bind_uniform_set(compute_list, specular_trace_sky_sets[v], 1);
 			rd->compute_list_set_push_constant(compute_list, &specular_push_constant, sizeof(specular_push_constant));
-			rd->compute_list_dispatch_threads(compute_list, p_gi_size.x, p_gi_size.y, 1);
+			rd->compute_list_dispatch_threads(compute_list, internal_size.x, internal_size.y, 1);
 		}
 		rd->compute_list_end();
 		RENDER_TIMESTAMP("HDDAGI GGX Trace End");
@@ -960,11 +979,9 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 				frame.previous_camera_transform = specular_history_valid ? hddagi->screen_probe_previous_cam_transform : camera->cam_transform;
 				frame.taa_jitter = camera->taa_jitter;
 				frame.previous_taa_jitter = specular_history_valid ? hddagi->screen_probe_previous_taa_jitter : camera->taa_jitter;
-				frame.size = p_gi_size;
-				frame.quality = svgf_quality;
+				frame.size = internal_size;
 				frame.history_valid = specular_history_valid;
 				frame.specular = true;
-				frame.specular_full_resolution = p_gi_size == internal_size;
 				frame.lights_changed = lights_changed;
 
 				HDDAGIScreenProbeSVGF::Resources resources;
@@ -992,7 +1009,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_APPLY]);
 			rd->compute_list_bind_uniform_set(compute_list, specular_svgf_succeeded[v] ? specular_denoised_apply_sets[v] : specular_apply_sets[v], 0);
 			rd->compute_list_set_push_constant(compute_list, &specular_push_constant, sizeof(specular_push_constant));
-			rd->compute_list_dispatch_threads(compute_list, p_gi_size.x, p_gi_size.y, 1);
+			rd->compute_list_dispatch_threads(compute_list, internal_size.x, internal_size.y, 1);
 		}
 		rd->compute_list_end();
 		rbgi->hddagi_specular_reflection_valid = true;
@@ -1004,7 +1021,6 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	}
 
 	hddagi->screen_probe_history_initialized = true;
-	hddagi->screen_probe_history_gi_size = p_gi_size;
 	hddagi->screen_probe_history_screen_size = internal_size;
 	hddagi->screen_probe_history_view_count = view_count;
 	hddagi->screen_probe_history_configuration = configuration;

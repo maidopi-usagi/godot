@@ -48,19 +48,19 @@ enum SVGFMode {
 	SVGF_MODE_ATROUS_DIFFUSE_1,
 	SVGF_MODE_ATROUS_DIFFUSE_2,
 	SVGF_MODE_ATROUS_DIFFUSE_3,
+	SVGF_MODE_ATROUS_DIFFUSE_4,
 	SVGF_MODE_SPECULAR_RECONSTRUCT,
 	SVGF_MODE_SPECULAR_TEMPORAL,
 	SVGF_MODE_SPECULAR_SPATIAL,
 	SVGF_MODE_MAX,
 };
 
-static constexpr uint32_t MAX_ATROUS_ITERATION_COUNT = 4u;
+static constexpr uint32_t MAX_ATROUS_ITERATION_COUNT = 5u;
 static constexpr uint32_t SHARED_ATROUS_ITERATION_COUNT = 2u;
 static constexpr uint32_t DIFFUSE_ATROUS_GROUP_SIZE_X = 16u;
 static constexpr uint32_t DIFFUSE_ATROUS_GROUP_SIZE_Y = 8u;
-static_assert(SVGF_MODE_ATROUS_DIFFUSE_3 - SVGF_MODE_ATROUS_DIFFUSE_0 + 1 == MAX_ATROUS_ITERATION_COUNT);
+static_assert(SVGF_MODE_ATROUS_DIFFUSE_4 - SVGF_MODE_ATROUS_DIFFUSE_0 + 1 == MAX_ATROUS_ITERATION_COUNT);
 static constexpr uint32_t HISTORY_FIX_FRAME_COUNT = 3u;
-static constexpr uint32_t HISTORY_FIX_BASE_PIXEL_STRIDE = 7u;
 
 struct SVGFDenoisePreset {
 	float view_z_limit;
@@ -76,8 +76,7 @@ static constexpr SVGFDenoisePreset SVGF_DIFFUSE_PRESET = { 500000.0f, 0.9f, 0.00
 static constexpr SVGFDenoisePreset SVGF_SPECULAR_PRESET = { 65504.0f, 0.95f, 0.0025f, 2.5f, 12.0f, 0.003f, 4.0e-5f };
 
 static constexpr uint32_t SVGF_CONTROL_HISTORY_VALID = 1u << 0;
-static constexpr uint32_t SVGF_CONTROL_SPECULAR_FULL_RESOLUTION = 1u << 2;
-static constexpr uint32_t SVGF_CONTROL_UNFILTERED_MIRROR = 1u << 3;
+static constexpr uint32_t SVGF_CONTROL_INTERLEAVED = 1u << 1;
 static constexpr uint32_t SVGF_CONTROL_LIGHTS_CHANGED = 1u << 4;
 
 struct alignas(16) SVGFFrameData {
@@ -136,7 +135,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		modes.push_back("\n#define MODE_SPECULAR_RECONSTRUCT\n");
 		modes.push_back("\n#define MODE_TEMPORAL\n#define SVGF_SPECULAR\n");
 		modes.push_back("\n#define MODE_SPECULAR_SPATIAL\n");
-		shader.initialize(modes);
+		shader.initialize(modes, String());
 		for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
 			shader.set_variant_enabled(mode, (mode >= SVGF_MODE_SPECULAR_RECONSTRUCT) == p_specular);
 		}
@@ -292,15 +291,20 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		const uint32_t previous_slot = view.history_slot;
 		const uint32_t current_slot = previous_slot ^ 1u;
 		const bool history_valid = p_frame.history_valid && view.history_initialized;
-		const uint32_t iteration_count = p_frame.specular ? 1u : HDDAGIScreenProbeSVGF::get_atrous_iteration_count(p_frame.quality);
+		// All three diffuse grids end with a filter step of 16 screen pixels.
+		const uint32_t iteration_count = p_frame.specular ? 1u : MAX_ATROUS_ITERATION_COUNT - p_frame.diffuse_shift;
 
 		SVGFPushConstant push_constant = {};
-		const bool unfiltered_mirror = p_frame.specular && (p_frame.specular_full_resolution || (p_frame.taa_jitter == Vector2() && p_frame.previous_taa_jitter == Vector2()));
-		push_constant.control[0] = (history_valid ? SVGF_CONTROL_HISTORY_VALID : 0u) | (p_frame.specular_full_resolution ? SVGF_CONTROL_SPECULAR_FULL_RESOLUTION : 0u) | (unfiltered_mirror ? SVGF_CONTROL_UNFILTERED_MIRROR : 0u) | ((p_frame.lights_changed || view.previous_lights_changed) ? SVGF_CONTROL_LIGHTS_CHANGED : 0u);
+		push_constant.control[0] = (history_valid ? SVGF_CONTROL_HISTORY_VALID : 0u) | ((p_frame.lights_changed || view.previous_lights_changed) ? SVGF_CONTROL_LIGHTS_CHANGED : 0u);
+		push_constant.control[1] = 1u << p_frame.diffuse_shift;
 		push_constant.control[3] = (p_frame.projection.is_orthogonal() ? 1u : 0u) | (p_frame.previous_projection.is_orthogonal() ? 2u : 0u);
 		const SVGFDenoisePreset &preset = p_frame.specular ? SVGF_SPECULAR_PRESET : SVGF_DIFFUSE_PRESET;
 		push_constant.tuning[0] = preset.view_z_limit;
 		push_constant.tuning[1] = preset.normal_threshold;
+		if (p_frame.interleaved) {
+			push_constant.control[0] |= SVGF_CONTROL_INTERLEAVED;
+			push_constant.tuning[1] = 0.8f;
+		}
 		push_constant.tuning[2] = preset.depth_tolerance;
 		push_constant.tuning[3] = preset.luminance_phi;
 		push_constant.atrous[0] = preset.normal_power;
@@ -316,10 +320,9 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		ERR_FAIL_NULL_V(uniform_set_cache, ERR_UNAVAILABLE);
 		const SVGFMode temporal_mode = p_frame.specular ? SVGF_MODE_SPECULAR_TEMPORAL : SVGF_MODE_TEMPORAL;
 		const RID temporal_shader = shader.version_get_shader(shader_version, temporal_mode);
-		const bool specular_reconstruction = p_frame.specular && p_frame.quality != HDDAGIScreenProbeSVGF::QUALITY_LOW;
 		RID specular_reconstruct_set;
 		RID temporal_signal_input = p_resources.radiance_hit_distance;
-		if (specular_reconstruction) {
+		if (p_frame.specular) {
 			const RID specular_reconstruct_shader = shader.version_get_shader(shader_version, SVGF_MODE_SPECULAR_RECONSTRUCT);
 			specular_reconstruct_set = uniform_set_cache->get_cache(
 					specular_reconstruct_shader, 0,
@@ -397,7 +400,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 			signal_source = signal_destination;
 		}
 
-		if (!temporal_set.is_valid() || !temporal_frame_data_set.is_valid() || (specular_reconstruction && !specular_reconstruct_set.is_valid()) || (!p_frame.specular && (!history_fix_set.is_valid() || !history_fix_frame_data_set.is_valid()))) {
+		if (!temporal_set.is_valid() || !temporal_frame_data_set.is_valid() || (p_frame.specular && !specular_reconstruct_set.is_valid()) || (!p_frame.specular && (!history_fix_set.is_valid() || !history_fix_frame_data_set.is_valid()))) {
 			return ERR_CANT_CREATE;
 		}
 		for (uint32_t iteration = 0; iteration < iteration_count; iteration++) {
@@ -418,8 +421,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 			rd->compute_list_dispatch_threads(list, p_frame.size.x, p_frame.size.y, 1);
 			rd->compute_list_end();
 		};
-		if (specular_reconstruction) {
-			push_constant.control[2] = uint32_t(p_frame.quality) << 2u;
+		if (p_frame.specular) {
 			RENDER_TIMESTAMP("HDDAGI GGX Reconstruction");
 			dispatch(SVGF_MODE_SPECULAR_RECONSTRUCT, specular_reconstruct_set);
 		}
@@ -428,15 +430,13 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 
 		if (!p_frame.specular) {
 			RENDER_TIMESTAMP("HDDAGI SVGF History Fix");
-			push_constant.control[1] = HISTORY_FIX_BASE_PIXEL_STRIDE;
 			push_constant.control[2] = HISTORY_FIX_FRAME_COUNT;
 			dispatch(SVGF_MODE_HISTORY_FIX, history_fix_set, history_fix_frame_data_set);
 		}
 
 		for (uint32_t iteration = 0; iteration < iteration_count; iteration++) {
 			RENDER_TIMESTAMP(p_frame.specular ? String("HDDAGI GGX Spatial") : "HDDAGI SVGF A-Trous Step " + itos(uint64_t(1) << iteration));
-			push_constant.control[1] = 1u << iteration;
-			push_constant.control[2] = (iteration == 0u ? 1u : 0u) | (iteration + 1u == iteration_count ? 2u : 0u) | (p_frame.specular ? uint32_t(p_frame.quality) << 2u : 0u);
+			push_constant.control[2] = (iteration == 0u ? 1u : 0u) | (iteration + 1u == iteration_count ? 2u : 0u);
 			const uint32_t atrous_mode = p_frame.specular ? uint32_t(SVGF_MODE_SPECULAR_SPATIAL) : SVGF_MODE_ATROUS_DIFFUSE_0 + iteration;
 			RD::ComputeListID compute_list = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(compute_list, pipelines[atrous_mode]);

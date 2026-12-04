@@ -76,14 +76,15 @@ void svgf_specular_reconstruct_main() {
 		return;
 	}
 
-	uint reconstruction_quality = min(params.control.z >> 2u, 2u);
-	float quality_response = float(reconstruction_quality) * 0.5;
-	float signal_resolution_scale = (params.control.x & 4u) != 0u ? 1.0 : 0.5;
-	float maximum_radius = mix(4.0, 6.0, quality_response) * signal_resolution_scale;
-	float filter_radius = maximum_radius * clamp(center_roughness * 8.0, 0.0, 1.0);
-	int sample_count = 2 + int(reconstruction_quality) * 2;
+	const float maximum_radius = 6.0;
+	float dynamic_reuse = center_dynamic ? smoothstep(0.12, 0.30, center_roughness) : 0.0;
+	float filter_radius = maximum_radius * clamp(center_roughness * 8.0, 0.0, 1.0) * mix(1.0, 0.75, dynamic_reuse);
+	const int sample_count = 6;
 	float broad_lobe_response = smoothstep(0.10, 0.30, center_roughness);
+	float route_mismatch_weight = mix(0.35 * smoothstep(0.16, 0.38, center_roughness), 0.85, dynamic_reuse);
+	float hit_distance_reuse = mix(broad_lobe_response * 0.5, 1.0, dynamic_reuse);
 	float reconstruction_response = smoothstep(0.10, 0.16, center_roughness) * (1.0 - smoothstep(0.34, 0.40, center_roughness));
+	reconstruction_response = max(reconstruction_response, 0.90 * dynamic_reuse);
 	float lobe_width = max(center_roughness * center_roughness, 0.02);
 	bool center_far_hit = center_signal.a >= 65000.0;
 
@@ -100,8 +101,9 @@ void svgf_specular_reconstruct_main() {
 			abs(gradient_up) < abs(gradient_down) ? gradient_up : gradient_down);
 	float base_plane_threshold = max(0.001, params.atrous.y * (((params.control.w & 1u) != 0u) ? 1.0 : center_view_z));
 
-	vec3 signal_sum = center_signal.rgb * 2.0;
-	float weight_sum = 2.0;
+	float center_weight = mix(2.0, 1.0, dynamic_reuse);
+	vec3 signal_sum = center_signal.rgb * center_weight;
+	float weight_sum = center_weight;
 	for (int sample_index = 0; sample_index < 8; sample_index++) {
 		if (sample_index >= sample_count) {
 			break;
@@ -144,12 +146,11 @@ void svgf_specular_reconstruct_main() {
 		float lobe_roughness = min(sample_specular_guide.x, center_roughness);
 		float narrow_lobe = 1.0 - smoothstep(0.05, 0.20, lobe_roughness);
 		float roughness_weight = exp2(-roughness_delta * mix(8.0, 32.0, narrow_lobe));
-		float route_mismatch_weight = 0.35 * smoothstep(0.16, 0.38, center_roughness);
 		float source_weight = sample_specular_guide.y == center_specular_guide.y ? 1.0 : route_mismatch_weight;
 		vec4 sample_signal = svgf_sanitize_signal(texelFetch(sampler2D(reconstruction_signal_input, reconstruction_nearest_sampler), sample_pos, 0));
 		bool sample_far_hit = sample_signal.a >= 65000.0;
 		float hit_class_weight = sample_far_hit == center_far_hit ? 1.0 : route_mismatch_weight;
-		float hit_weight = hit_class_weight * mix(exp2(-abs(svgf_hit_log(sample_signal.a) - svgf_hit_log(center_signal.a)) * 12.0), 1.0, broad_lobe_response * 0.5);
+		float hit_weight = hit_class_weight * mix(exp2(-abs(svgf_hit_log(sample_signal.a) - svgf_hit_log(center_signal.a)) * 12.0), 1.0, hit_distance_reuse);
 		float radial_weight = max(1.0 - 0.35 * length(disk_sample), 0.5);
 		float weight = radial_weight * svgf_specular_normal_weight(normal_cosine, lobe_width * lobe_width) * roughness_weight * source_weight * hit_weight;
 		if (!(weight > 1e-5) || !svgf_finite_float(weight)) {
@@ -194,7 +195,7 @@ void svgf_specular_temporal_main() {
 			if (svgf_valid_view_z(abs(sample_view_z))) {
 				vec4 sample_signal = texelFetch(sampler2D(current_signal_input, nearest_sampler), sample_position, 0);
 				if (sample_signal.a > 0.0) {
-					packed_sample = vec4(svgf_rgb_to_ycocg(sample_signal.rgb), 1.0);
+					packed_sample = vec4(svgf_rgb_to_ycocg(sample_signal.rgb), sample_view_z);
 				}
 			}
 		}
@@ -209,7 +210,7 @@ void svgf_specular_temporal_main() {
 	vec4 current_encoded_normal = texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), pixel, 0);
 	vec2 current_specular_guide = svgf_unpack_specular_roughness_source(current_encoded_normal.a);
 	float current_roughness = current_specular_guide.x;
-	if (current_roughness >= 0.40 || (current_roughness == 0.0 && (params.control.x & 8u) != 0u)) {
+	if (current_roughness >= 0.40 || current_roughness == 0.0) {
 		imageStore(current_normal_roughness_output, pixel, vec4(0.0));
 		return;
 	}
@@ -221,32 +222,32 @@ void svgf_specular_temporal_main() {
 	vec3 current_normal = svgf_decode_normal(current_encoded_normal);
 	bool current_surface_valid = svgf_valid_view_z(current_view_z);
 	bool current_dynamic = packed_view_z < 0.0;
-	ivec2 screen_size = textureSize(sampler2D(motion_input, nearest_sampler), 0);
-	ivec2 surface_pixel = specular_surface_pixel(pixel, size, screen_size, packed_view_z);
-	vec2 motion = texelFetch(sampler2D(motion_input, nearest_sampler), surface_pixel, 0).xy;
+	vec2 motion = texelFetch(sampler2D(motion_input, nearest_sampler), pixel, 0).xy;
 	bool motion_valid = svgf_finite_vec2(motion);
 
 	vec3 accumulated_history = vec3(0.0);
 	vec2 accumulated_moments = vec2(0.0);
 	float accumulated_history_length = 0.0;
 	float accumulated_history_screen_confidence = 0.0;
+	float accumulated_normal_agreement = 0.0;
 	float history_weight_sum = 0.0;
 	float reflection_motion_pixels = length(motion * vec2(size));
 	float maximum_history_tap_weight = 0.0;
 	if ((params.control.x & 1u) != 0u && current_surface_valid && motion_valid) {
 		vec2 current_uv = (vec2(pixel) + 0.5) / vec2(size);
-		vec2 current_surface_uv = (vec2(surface_pixel) + 0.5) / vec2(screen_size);
-		bool half_resolution_specular = (params.control.x & 4u) == 0u;
-		vec2 previous_uv = half_resolution_specular ? current_uv + motion : current_surface_uv + motion + (frame_data.taa_jitter.zw - frame_data.taa_jitter.xy) * 0.5;
+		vec2 previous_uv = current_uv + motion + (frame_data.taa_jitter.zw - frame_data.taa_jitter.xy) * 0.5;
 		vec3 current_view_position;
-		if (svgf_reconstruct_view(frame_data.current_inv_projection, current_surface_uv, current_view_z, (params.control.w & 1u) != 0u, current_view_position)) {
+		if (svgf_reconstruct_view(frame_data.current_inv_projection, current_uv, current_view_z, (params.control.w & 1u) != 0u, current_view_position)) {
 			vec3 expected_previous_position = (frame_data.current_view_to_previous_view * vec4(current_view_position, 1.0)).xyz;
 			vec3 current_normal_previous_view = transpose(mat3(frame_data.previous_view_to_world)) * current_normal;
 			float expected_previous_view_z = -expected_previous_position.z;
 			if (svgf_valid_view_z(expected_previous_view_z)) {
-				vec2 parallax = svgf_specular_parallax(current_view_position, expected_previous_position, current_signal.a);
-				reflection_motion_pixels = max(reflection_motion_pixels, length(parallax * vec2(size)));
-				if (!current_dynamic && current_roughness < 0.12 && any(notEqual(parallax, vec2(0.0)))) {
+				vec2 parallax = vec2(0.0);
+				if (!current_dynamic) {
+					parallax = svgf_specular_parallax(current_view_position, expected_previous_position, current_signal.a);
+					reflection_motion_pixels = max(reflection_motion_pixels, length(parallax * vec2(size)));
+				}
+				if (current_roughness < 0.12 && any(notEqual(parallax, vec2(0.0)))) {
 					vec2 virtual_uv = previous_uv + parallax * (1.0 - smoothstep(0.04, 0.12, current_roughness));
 					ivec2 virtual_pixel = ivec2(floor(virtual_uv * vec2(size)));
 					if (all(greaterThanEqual(virtual_pixel, ivec2(0))) && all(lessThan(virtual_pixel, size))) {
@@ -294,6 +295,7 @@ void svgf_specular_temporal_main() {
 							accumulated_moments += tap_moments * tap_weight;
 							accumulated_history_length += tap_history_length * tap_weight;
 							accumulated_history_screen_confidence += history_metadata.z * tap_weight;
+							accumulated_normal_agreement += tap_normal_agreement * tap_weight;
 							history_weight_sum += tap_weight;
 							maximum_history_tap_weight = max(maximum_history_tap_weight, tap_weight);
 						}
@@ -314,24 +316,24 @@ void svgf_specular_temporal_main() {
 		vec2 previous_moments = accumulated_moments / history_weight_sum;
 		float previous_history_length = accumulated_history_length / history_weight_sum;
 		float previous_screen_confidence = accumulated_history_screen_confidence / history_weight_sum;
-		float reprojection_quality = !current_dynamic ? 1.0 : sqrt(clamp(history_weight_sum, 0.0, 1.0));
 		float history_confidence = 1.0;
 		float broad_history_response = smoothstep(0.05, 0.12, current_roughness);
 		float stationary_history_length = mix(12.0, params.atrous.w, broad_history_response);
-		float motion_history_response = max(current_dynamic ? 1.0 : 0.0, smoothstep(0.25, 2.0, reflection_motion_pixels));
-		float moving_history_length = current_dynamic ? mix(12.0, 4.0, smoothstep(1.0, 8.0, reflection_motion_pixels)) : 12.0;
+		float motion_response = smoothstep(0.25, 2.0, reflection_motion_pixels);
+		float normal_change = 1.0 - accumulated_normal_agreement / history_weight_sum;
+		float rotation_response = current_dynamic ? smoothstep(mix(0.0025, 0.008, broad_history_response), 0.035, normal_change) : 0.0;
+		float motion_history_response = max(motion_response, rotation_response);
+		float moving_history_length = current_dynamic ? mix(16.0, 4.0, max(smoothstep(1.0, 8.0, reflection_motion_pixels), rotation_response)) : 12.0;
 		float maximum_history_length = mix(stationary_history_length, moving_history_length, motion_history_response);
-		if ((params.control.x & 4u) != 0u) {
-			float temporal_roughness = max(current_roughness, 0.0316227766);
-			maximum_history_length = mix(2.0, maximum_history_length, clamp(temporal_roughness / 0.05, 0.0, 1.0));
-		}
+		float temporal_roughness = max(current_roughness, 0.0316227766);
+		maximum_history_length = mix(2.0, maximum_history_length, clamp(temporal_roughness / 0.05, 0.0, 1.0));
 		if (current_roughness == 0.0) {
 			maximum_history_length = mix(maximum_history_length, 2.0, motion_history_response);
 		}
 		maximum_history_length = min(maximum_history_length, params.atrous.w);
 		vec3 neighborhood_center;
 		vec3 neighborhood_extent;
-		if (svgf_temporal_neighborhood(current_signal.rgb, neighborhood_center, neighborhood_extent)) {
+		if (svgf_temporal_neighborhood(current_signal.rgb, packed_view_z, neighborhood_center, neighborhood_extent)) {
 			vec3 history_ycocg = svgf_rgb_to_ycocg(history_signal);
 			float clamp_response = motion_history_response;
 			if ((params.control.x & 16u) != 0u) {
@@ -351,18 +353,24 @@ void svgf_specular_temporal_main() {
 			vec3 normalized_history_error = abs(clamped_history_ycocg - history_ycocg) / max(neighborhood_extent, vec3(0.1));
 			history_confidence = clamp(1.0 - length(normalized_history_error), 0.0, 1.0);
 			history_confidence = history_confidence * 0.75 + 0.25;
-			if (current_dynamic && reflection_motion_pixels > 0.25) {
+			if (current_dynamic && motion_history_response > 0.0) {
 				float mismatch = abs(history_ycocg.x - neighborhood_center.x) / max(neighborhood_extent.x, 0.03 + 0.05 * neighborhood_center.x);
-				float response = smoothstep(0.35, 1.5, mismatch) * smoothstep(0.25, 2.0, reflection_motion_pixels);
+				float response = smoothstep(0.35, 1.5, mismatch) * motion_history_response;
 				maximum_history_length = mix(maximum_history_length, min(maximum_history_length, 2.0), response);
 			}
 			history_signal = max(svgf_ycocg_to_rgb(clamped_history_ycocg), vec3(0.0));
 		}
-		float advanced_history_length = previous_history_length * history_confidence + 1.0;
-		history_length = max(1.0, min(advanced_history_length, maximum_history_length) * reprojection_quality);
-		float signal_alpha = 1.0 / max(history_length, 1.0);
+		float signal_alpha;
+		if (current_dynamic) {
+			float retained_length = previous_history_length * mix(1.0, history_confidence, motion_history_response);
+			history_length = svgf_advance_dynamic_history(retained_length, maximum_history_length, history_weight_sum, signal_alpha);
+		} else {
+			history_length = max(1.0, min(previous_history_length * history_confidence + 1.0, maximum_history_length));
+			signal_alpha = 1.0 / history_length;
+		}
 		output_signal.rgb = mix(history_signal, current_signal.rgb, signal_alpha);
-		float moment_alpha = max(signal_alpha, 0.5 * broad_history_response);
+		float moment_response = current_dynamic ? mix(0.08, 0.5, motion_history_response) : 0.5;
+		float moment_alpha = max(signal_alpha, moment_response * broad_history_response);
 		output_moments = mix(max(previous_moments, vec2(0.0)), vec2(current_moment_luminance, current_moment_luminance * current_moment_luminance), moment_alpha);
 		output_screen_confidence = mix(previous_screen_confidence, current_screen_confidence, signal_alpha);
 		float source_step = 1.0 / SPECULAR_SOURCE_METADATA_QUANTIZATION;
@@ -427,18 +435,12 @@ void svgf_specular_spatial_main() {
 		imageStore(filtered_signal_output, pixel, vec4(0.0));
 		return;
 	}
-	if (center_roughness == 0.0 && (params.control.x & 8u) != 0u) {
-		// Medium and High already copied the mirror ray into this image during reconstruction.
-		if ((params.control.z >> 2u) == 0u) {
-			imageStore(filtered_signal_output, pixel, texelFetch(sampler2D(current_raw_signal_input, nearest_sampler), pixel, 0));
-		}
+	if (center_roughness == 0.0) {
+		// Reconstruction already copied the mirror ray to the output.
 		return;
 	}
 	vec4 center_signal = svgf_sanitize_signal(texelFetch(sampler2D(filtered_signal_input, nearest_sampler), pixel, 0));
-	uint specular_quality = min(params.control.z >> 2u, 2u);
-	float quality_response = float(specular_quality) * 0.5;
-	float signal_resolution_scale = (params.control.x & 4u) != 0u ? 1.0 : 0.5;
-	float maximum_radius = mix(4.0, 8.0, quality_response) * signal_resolution_scale;
+	const float maximum_radius = 8.0;
 	float filter_radius = maximum_radius * clamp(center_roughness * 8.0, 0.0, 1.0);
 	if (filter_radius <= 1.0) {
 		svgf_store_specular(pixel, center_signal.rgb);
@@ -446,11 +448,10 @@ void svgf_specular_spatial_main() {
 	}
 	float packed_view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), pixel, 0).r;
 	float center_view_z = abs(packed_view_z);
+	bool center_dynamic = packed_view_z < 0.0;
 	vec4 center_encoded_normal = texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), pixel, 0);
 	float motion_pixels = 0.0;
-	ivec2 screen_size = textureSize(sampler2D(current_motion_input, nearest_sampler), 0);
-	ivec2 surface_pixel = specular_surface_pixel(pixel, size, screen_size, packed_view_z);
-	vec2 motion = texelFetch(sampler2D(current_motion_input, nearest_sampler), surface_pixel, 0).xy;
+	vec2 motion = texelFetch(sampler2D(current_motion_input, nearest_sampler), pixel, 0).xy;
 	if (svgf_finite_vec2(motion)) {
 		motion_pixels = length(motion * vec2(size));
 	}
@@ -477,7 +478,11 @@ void svgf_specular_spatial_main() {
 				if (any(lessThan(sample_pos, ivec2(0))) || any(greaterThanEqual(sample_pos, size))) {
 					continue;
 				}
-				float sample_view_z = abs(texelFetch(sampler2D(current_view_z_input, nearest_sampler), sample_pos, 0).r);
+				float sample_view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), sample_pos, 0).r;
+				if ((sample_view_z < 0.0) != center_dynamic) {
+					continue;
+				}
+				sample_view_z = abs(sample_view_z);
 				vec4 sample_encoded_normal = texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), sample_pos, 0);
 				vec3 sample_normal = svgf_decode_normal(sample_encoded_normal);
 				vec2 sample_moments = texelFetch(sampler2D(temporal_moments_input, nearest_sampler), sample_pos, 0).xy;
@@ -506,9 +511,10 @@ void svgf_specular_spatial_main() {
 
 	float young_history = 1.0 - smoothstep(1.0, 3.0, history_length);
 	float standard_deviation = sqrt(max(center_variance, 0.0)) / SPECULAR_MOMENT_LUMINANCE_SCALE;
-	float mean_luminance = max(center_moments.x / SPECULAR_MOMENT_LUMINANCE_SCALE, 0.1);
+	float dynamic_reuse = center_dynamic ? smoothstep(0.12, 0.30, center_roughness) : 0.0;
+	float mean_luminance = max(center_moments.x / SPECULAR_MOMENT_LUMINANCE_SCALE, mix(0.1, 0.008, dynamic_reuse));
 	float coefficient_of_variation = standard_deviation / mean_luminance;
-	float noise_threshold = mix(0.55, 0.35, quality_response);
+	const float noise_threshold = 0.35;
 	bool filter_needed = young_history > 0.0 || coefficient_of_variation > noise_threshold ||
 			(motion_filter_response > 0.1 && coefficient_of_variation > 0.2);
 	if (!filter_needed || !svgf_finite_vec2(motion)) {
@@ -516,10 +522,9 @@ void svgf_specular_spatial_main() {
 		return;
 	}
 
-	bool center_dynamic = packed_view_z < 0.0;
 	vec3 center_metadata = svgf_unpack_specular_metadata(center_signal.a);
 	bool center_far_hit = center_metadata.y > 1.0 - 0.5 / SPECULAR_HIT_METADATA_QUANTIZATION;
-	int sample_count = min(4 + int(specular_quality) * 2 + (young_history > 0.0 ? 2 : 0), 8);
+	const int sample_count = 8;
 	float random_angle = float(svgf_spatial_hash(uvec2(pixel)) & 0xffffu) * (6.28318530718 / 65536.0);
 	vec2 rotation = vec2(cos(random_angle), sin(random_angle));
 	float roughness_response = smoothstep(0.05, 0.30, center_roughness);
@@ -604,7 +609,8 @@ void svgf_specular_spatial_main() {
 		float source_weight = mix(exp2(-abs(sample_metadata.z - center_metadata.z) * 4.0), 1.0, roughness_response);
 		float sample_luminance = svgf_specular_luminance(sample_signal.rgb);
 		float luminance_weight = exp(-abs(center_luminance - sample_luminance) / max(luminance_scale, 1e-5));
-		luminance_weight = mix(luminance_weight, 1.0, young_history * 0.75);
+		float relax_luminance_weight = max(young_history * 0.75, dynamic_reuse * 0.55);
+		luminance_weight = mix(luminance_weight, 1.0, relax_luminance_weight);
 		float radial_weight = max(1.0 - 0.35 * length(disk_sample), 0.5);
 		float weight = radial_weight * svgf_specular_normal_weight(normal_cosine, lobe_width * lobe_width) * roughness_weight * hit_weight * source_weight * luminance_weight;
 		if (!(weight > 1e-5) || !svgf_finite_float(weight)) {

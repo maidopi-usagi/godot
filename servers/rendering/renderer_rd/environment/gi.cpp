@@ -3846,11 +3846,12 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 
 	Size2i internal_size = p_render_buffers->get_internal_size();
 
-	if (rbgi->using_half_size_gi != half_resolution) {
+	const bool use_half_resolution = half_resolution && !p_use_hddagi;
+	if (rbgi->using_half_size_gi != use_half_resolution) {
 		p_render_buffers->clear_context(RB_SCOPE_GI);
 	}
 	Size2i gi_size = internal_size;
-	if (half_resolution) {
+	if (use_half_resolution) {
 		gi_size.x >>= 1;
 		gi_size.y >>= 1;
 	}
@@ -3902,7 +3903,7 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 		p_render_buffers->create_texture_view(RB_SCOPE_GI, RB_TEX_REFLECTION_U32, RB_TEX_REFLECTION, tv);
 		p_render_buffers->create_texture_view(RB_SCOPE_GI, RB_TEX_REFLECTION_U32_FILTERED, RB_TEX_REFLECTION_FILTERED, tv);
 
-		rbgi->using_half_size_gi = half_resolution;
+		rbgi->using_half_size_gi = use_half_resolution;
 	}
 
 	// Setup our scene data

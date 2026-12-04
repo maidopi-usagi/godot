@@ -566,6 +566,7 @@ private:
 		struct ScreenProbePushConstant {
 			enum {
 				FLAG_DETAIL_TRACE = 1u << 0u,
+				FLAG_INTERLEAVED_DIRECTIONS = 1u << 1u,
 				FLAG_DIRECTIONAL_HISTORY_VALID = 1u << 3u,
 				FLAG_DIRECTIONAL_MOTION_VALID = 1u << 5u,
 				FLAG_DETAIL_TRACE_QUALITY_SHIFT = 7u,
@@ -573,8 +574,9 @@ private:
 				FLAG_UNIFORM_PLACEMENT_JITTER = 1u << 9u,
 			};
 
-			int32_t gi_size[2];
 			int32_t screen_size[2];
+			uint32_t diffuse_shift;
+			uint32_t pad;
 
 			int32_t probe_size;
 			uint32_t view_index;
@@ -902,7 +904,6 @@ public:
 		uint32_t version = 0;
 		uint32_t render_pass = 0;
 		bool screen_probe_history_initialized = false;
-		Size2i screen_probe_history_gi_size;
 		Size2i screen_probe_history_screen_size;
 		uint32_t screen_probe_history_view_count = 0;
 		uint32_t screen_probe_history_configuration = 0;
@@ -1113,13 +1114,12 @@ public:
 
 	void init(RendererRD::SkyRD *p_sky);
 	void free();
-	bool is_using_half_resolution() const { return half_resolution; }
 
 	Ref<HDDAGI> create_hddagi(RID p_env, const Vector3 &p_world_anchor, const Vector3 &p_planar_world_forward, float p_cascade_forward_offset, uint32_t p_requested_history_size);
 
 	void setup_voxel_gi_instances(RenderDataRD *p_render_data, Ref<RenderSceneBuffersRD> p_render_buffers, const Transform3D &p_transform, const PagedArray<RID> &p_voxel_gi_instances, uint32_t &r_voxel_gi_instances_used);
 	void process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddagi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices, uint32_t p_view_count, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_cam_transform, const PagedArray<RID> &p_voxel_gi_instances);
-	void process_hddagi_screen_probes(const RenderDataRD *p_render_data, const RID *p_normal_roughness_slices, const RID *p_hiz_slices, const RID *p_previous_screen_color_slices, const RID *p_previous_screen_depth_slices, bool p_previous_screen_color_valid, Size2i p_hiz_size, uint32_t p_hiz_mip_count, bool p_detail_trace, Size2i p_gi_size, float p_exposure_normalization, float p_ibl_exposure_normalization, float p_normal_bias);
+	void process_hddagi_screen_probes(const RenderDataRD *p_render_data, const RID *p_normal_roughness_slices, const RID *p_hiz_slices, const RID *p_previous_screen_color_slices, const RID *p_previous_screen_depth_slices, bool p_previous_screen_color_valid, Size2i p_hiz_size, uint32_t p_hiz_mip_count, bool p_detail_trace, float p_exposure_normalization, float p_ibl_exposure_normalization, float p_normal_bias);
 	void disable_hddagi_screen_probes(Ref<RenderSceneBuffersRD> p_render_buffers);
 
 	RID voxel_gi_instance_create(RID p_base);

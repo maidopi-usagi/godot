@@ -1828,7 +1828,7 @@
 			<return type="void" />
 			<param index="0" name="half_resolution" type="bool" />
 			<description>
-				If [param half_resolution] is [code]true[/code], renders [VoxelGI] and Dynamic GI ([member Environment.dynamic_gi_enabled]) buffers at halved resolution on each axis (e.g. 960×540 when the viewport size is 1920×1080). This improves performance significantly when VoxelGI or Dynamic GI is enabled, at the cost of artifacts that may be visible on polygon edges. The loss in quality becomes less noticeable as the viewport resolution increases. [LightmapGI] rendering is not affected by this setting. Equivalent to [member ProjectSettings.rendering/global_illumination/gi/use_half_resolution].
+				If [param half_resolution] is [code]true[/code], renders [VoxelGI] at half the width and height. This setting is ignored when Dynamic GI ([member Environment.dynamic_gi_enabled]) is enabled, including when combined with [VoxelGI]. See [member ProjectSettings.rendering/global_illumination/gi/use_half_resolution] and [member ProjectSettings.rendering/global_illumination/hddagi/quality].
 			</description>
 		</method>
 		<method name="global_shader_parameter_add">

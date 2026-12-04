@@ -31,6 +31,10 @@ vec3 sample_environment(vec3 ray_direction_view) {
 #if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE)
 
 #ifdef MODE_SPECULAR_TRACE
+float specular_receiver_exclusion(float view_z) {
+	return max(0.01, abs(view_z) / float(params.screen_size.y));
+}
+
 bool detail_trace_geometric_normal(ivec2 pixel, vec3 center_view, vec3 shading_normal_view, bool shading_normal_valid, out vec3 r_normal_view) {
 	vec3 left_view;
 	vec3 right_view;
@@ -73,7 +77,6 @@ bool detail_trace_geometric_normal(ivec2 pixel, vec3 center_view, vec3 shading_n
 	r_normal_view = vec3(0.0, 0.0, 1.0);
 	return false;
 }
-
 #endif
 
 bool trace_screen_detail(vec3 origin_view, vec3 ray_direction_view, float distance_limit, out vec3 r_endpoint_view, out vec3 r_endpoint_normal_view) {
@@ -137,7 +140,7 @@ bool trace_screen_detail(vec3 origin_view, vec3 ray_direction_view, float distan
 #ifdef MODE_SPECULAR_TRACE
 	int mip_level = min(2, max_mip);
 	int iterations_remaining = detail_trace_quality == 1u ? 32 : (detail_trace_quality == 2u ? 16 : 50);
-	float receiver_exclusion = max(0.01, abs(origin_view.z) / detail_size.y);
+	float receiver_exclusion = specular_receiver_exclusion(origin_view.z);
 	const float candidate_normal_threshold = -0.01;
 #else
 	int mip_level = min(1, max_mip);

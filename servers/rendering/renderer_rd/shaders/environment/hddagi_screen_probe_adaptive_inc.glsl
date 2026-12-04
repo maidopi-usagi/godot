@@ -102,7 +102,7 @@ bool directional_adaptive_candidate_surface(ivec2 tile, uint candidate_index, ou
 #ifdef MODE_DIRECTIONAL_ADAPTIVE_SPAWN
 
 ivec2 directional_adaptive_owner_tile(ivec2 screen_position) {
-	return (screen_position * params.gi_size / params.screen_size) / params.probe_size;
+	return screen_position / params.probe_size;
 }
 
 ivec2 directional_adaptive_history_tile_offset(int index) {
@@ -226,7 +226,7 @@ bool directional_adaptive_reproject_previous_surface(uvec4 previous_packed, ivec
 }
 
 float directional_adaptive_retained_coverage(ivec2 screen_position, vec3 receiver_view, vec3 receiver_normal, bool receiver_dynamic) {
-	vec2 probe_screen_extent = max(vec2(params.probe_size) * vec2(params.screen_size) / vec2(params.gi_size), vec2(1.0));
+	vec2 probe_screen_extent = vec2(params.probe_size);
 	float coverage = 0.0;
 	for (uint retained_index = 0u; retained_index < directional_adaptive_retained_count; retained_index++) {
 		ivec2 retained_screen_position;
@@ -317,7 +317,7 @@ float directional_adaptive_prior_coverage(uint candidate_index, ivec2 screen_pos
 	vec2 screen_uv = (vec2(screen_position) + 0.5) / vec2(params.screen_size);
 	vec2 probe_grid_position = directional_grid_uv_to_probe_texel(screen_uv);
 	ivec2 search_base = ivec2(floor(probe_grid_position));
-	vec2 probe_screen_extent = max(vec2(params.probe_size) * vec2(params.screen_size) / vec2(params.gi_size), vec2(1.0));
+	vec2 probe_screen_extent = vec2(params.probe_size);
 	vec4 corner_coverage = vec4(0.0);
 	for (int y = 0; y <= 1; y++) {
 		for (int x = 0; x <= 1; x++) {

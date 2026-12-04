@@ -36,13 +36,6 @@
 
 class HDDAGIScreenProbeSVGF {
 public:
-	enum Quality {
-		QUALITY_LOW,
-		QUALITY_MEDIUM,
-		QUALITY_HIGH,
-		QUALITY_MAX,
-	};
-
 	struct FrameSettings {
 		Projection projection;
 		Projection previous_projection;
@@ -51,10 +44,10 @@ public:
 		Vector2 taa_jitter;
 		Vector2 previous_taa_jitter;
 		Size2i size;
-		Quality quality = QUALITY_HIGH;
+		uint32_t diffuse_shift = 0;
 		bool history_valid = false;
+		bool interleaved = false;
 		bool specular = false;
-		bool specular_full_resolution = false;
 		bool lights_changed = false;
 	};
 
@@ -75,9 +68,6 @@ public:
 	};
 
 	static bool is_supported();
-	static constexpr uint32_t get_atrous_iteration_count(Quality p_quality) {
-		return p_quality == QUALITY_LOW ? 1u : (p_quality == QUALITY_MEDIUM ? 2u : 4u);
-	}
 
 	Error denoise(uint32_t p_view_id, const FrameSettings &p_frame, const Resources &p_resources);
 	void clear();

@@ -4,10 +4,6 @@
 
 #VERSION_DEFINES
 
-#if defined(SVGF_SPECULAR) || defined(MODE_SPECULAR_SPATIAL)
-#include "hddagi_specular_surface_inc.glsl"
-#endif
-
 #ifdef ATROUS_STEP_SIZE
 #if ATROUS_STEP_SIZE <= 2
 #define ATROUS_SHARED
@@ -18,7 +14,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #endif
 
 layout(push_constant, std430) uniform Params {
-	uvec4 control; // Mode controls: history valid / stride, history-fix frame count / A-Trous flags, current/previous orthographic bits.
+	uvec4 control; // Flags, diffuse stride, history-fix frame count or last filter step, projection flags.
 	vec4 tuning; // Denoising range, temporal normal threshold, temporal relative depth, luminance phi.
 	vec4 atrous; // Normal power, plane-distance threshold, variance epsilon, maximum history length.
 }
@@ -96,6 +92,7 @@ const float HISTORY_LENGTH_STORAGE_SCALE = 255.0;
 const float MOMENT_LUMINANCE_SCALE = 64.0;
 const float DIFFUSE_SIGNAL_SCALE = 1.0 / 512.0;
 const float MOMENT_LUMINANCE_MAX = 255.0;
+const uint SVGF_CONTROL_INTERLEAVED = 1u << 1;
 
 bool svgf_finite_float(float value) {
 	return !isnan(value) && !isinf(value);
@@ -193,6 +190,9 @@ bool svgf_history_tap_valid(ivec2 tap_pos, ivec2 size, bool current_dynamic, vec
 		return false;
 	}
 	float packed_view_z = texelFetch(sampler2D(previous_view_z_input, nearest_sampler), tap_pos, 0).r;
+	if ((packed_view_z < 0.0) != current_dynamic) {
+		return false;
+	}
 	float previous_view_z = abs(packed_view_z);
 	vec4 previous_encoded_normal = texelFetch(sampler2D(previous_normal_roughness_input, nearest_sampler), tap_pos, 0);
 	vec3 previous_normal = svgf_decode_normal(previous_encoded_normal);
@@ -210,21 +210,13 @@ bool svgf_history_tap_valid(ivec2 tap_pos, ivec2 size, bool current_dynamic, vec
 	}
 	vec4 previous_moments = texelFetch(sampler2D(previous_moments_input, nearest_sampler), tap_pos, 0);
 	r_moments = previous_moments.xy;
-#ifdef SVGF_SPECULAR
-	if (current_dynamic && packed_view_z < 0.0) {
-#else
 	if (current_dynamic) {
-#endif
 		return true;
 	}
-	vec2 tap_uv = (vec2(tap_pos) + 0.5) / vec2(size);
 #ifdef SVGF_SPECULAR
-	if ((params.control.x & 4u) == 0u) {
-		ivec2 screen_size = textureSize(sampler2D(motion_input, nearest_sampler), 0);
-		tap_uv = (vec2(specular_surface_pixel(tap_pos, size, screen_size, packed_view_z)) + 0.5) / vec2(screen_size);
-	}
+	vec2 tap_uv = (vec2(tap_pos) + 0.5) / vec2(size);
 #else
-	tap_uv = (vec2(tap_pos * 2) + 0.5) / frame_data.screen_size.xy;
+	vec2 tap_uv = (vec2(tap_pos * int(params.control.y)) + 0.5) / frame_data.screen_size.xy;
 #endif
 	vec3 previous_position;
 	if (!svgf_reconstruct_view(frame_data.previous_inv_projection, tap_uv, previous_view_z, (params.control.w & 2u) != 0u, previous_position)) {
@@ -234,11 +226,22 @@ bool svgf_history_tap_valid(ivec2 tap_pos, ivec2 size, bool current_dynamic, vec
 	return abs(dot(previous_position - expected_previous_position, current_normal_previous_view)) <= plane_tolerance;
 }
 
-bool svgf_temporal_neighborhood(vec3 center_signal, out vec3 r_center, out vec3 r_extent) {
+float svgf_advance_dynamic_history(float previous_length, float maximum_length, float support, out float alpha) {
+	// A partial footprint changes how much to trust the history this frame.
+	// Multiplying its length every frame prevents narrow surfaces from accumulating.
+	float continuity = smoothstep(0.05, 0.55, support);
+	float history_length = clamp(previous_length + 1.0 - 2.0 * (1.0 - continuity), 1.0, maximum_length);
+	alpha = 1.0 / max(history_length * mix(0.35, 1.0, continuity), 1.0);
+	return history_length;
+}
+
+bool svgf_temporal_neighborhood(vec3 center_signal, float center_view_z, out vec3 r_center, out vec3 r_extent) {
 	vec3 center_ycocg = svgf_rgb_to_ycocg(center_signal);
 	vec3 sample_sum = center_ycocg;
 	vec3 sample_square_sum = center_ycocg * center_ycocg;
 	float sample_count = 1.0;
+	bool center_dynamic = center_view_z < 0.0;
+	float dynamic_depth_tolerance = 0.02 + 0.02 * abs(center_view_z);
 #ifdef SVGF_SPECULAR
 	ivec2 shared_center = ivec2(gl_LocalInvocationID.xy) + ivec2(TEMPORAL_NEIGHBORHOOD_RADIUS);
 #else
@@ -251,6 +254,9 @@ bool svgf_temporal_neighborhood(vec3 center_signal, out vec3 r_center, out vec3 
 			}
 #ifdef SVGF_SPECULAR
 			vec4 packed_sample = temporal_neighborhood_ycocg[shared_center.y + y][shared_center.x + x];
+			if (packed_sample.w == 0.0 || (center_dynamic && (packed_sample.w > 0.0 || abs(packed_sample.w - center_view_z) > dynamic_depth_tolerance))) {
+				continue;
+			}
 #else
 			ivec2 tap = ivec2(gl_GlobalInvocationID.xy) + ivec2(x, y);
 			if (any(lessThan(tap, ivec2(0))) || any(greaterThanEqual(tap, size))) {
@@ -258,14 +264,15 @@ bool svgf_temporal_neighborhood(vec3 center_signal, out vec3 r_center, out vec3 
 			}
 			float view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), tap, 0).r;
 			vec4 signal = texelFetch(sampler2D(current_signal_input, nearest_sampler), tap, 0);
-			if (!svgf_valid_view_z(abs(view_z)) || !svgf_finite_vec4(signal)) {
+			if (!svgf_valid_view_z(abs(view_z)) || !svgf_finite_vec4(signal) ||
+					(center_dynamic && (view_z > 0.0 || abs(view_z - center_view_z) > dynamic_depth_tolerance))) {
 				continue;
 			}
-			vec4 packed_sample = vec4(svgf_rgb_to_ycocg(signal.rgb * DIFFUSE_SIGNAL_SCALE), 1.0);
+			vec3 packed_sample = svgf_rgb_to_ycocg(signal.rgb * DIFFUSE_SIGNAL_SCALE);
 #endif
 			sample_sum += packed_sample.xyz;
 			sample_square_sum += packed_sample.xyz * packed_sample.xyz;
-			sample_count += packed_sample.w;
+			sample_count += 1.0;
 		}
 	}
 	if (sample_count < 2.0) {
@@ -280,6 +287,32 @@ bool svgf_temporal_neighborhood(vec3 center_signal, out vec3 r_center, out vec3 
 }
 
 #ifndef SVGF_SPECULAR
+float svgf_dynamic_neighbor_luminance(ivec2 pixel, ivec2 size, float view_z, vec3 normal) {
+	const ivec2 offsets[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+	float largest = 0.0;
+	float second_largest = 0.0;
+	float depth_tolerance = 0.02 + 0.02 * view_z;
+	for (int i = 0; i < 4; i++) {
+		ivec2 tap = pixel + offsets[i];
+		if (any(lessThan(tap, ivec2(0))) || any(greaterThanEqual(tap, size))) {
+			continue;
+		}
+		float tap_view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), tap, 0).r;
+		if (tap_view_z >= 0.0 || abs(tap_view_z + view_z) > depth_tolerance) {
+			continue;
+		}
+		vec3 tap_normal = svgf_decode_normal(texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), tap, 0));
+		if (dot(tap_normal, normal) < 0.75) {
+			continue;
+		}
+		vec4 sample_signal = svgf_sanitize_signal(texelFetch(sampler2D(current_signal_input, nearest_sampler), tap, 0));
+		float sample_luminance = svgf_luminance(sample_signal.rgb) * DIFFUSE_SIGNAL_SCALE;
+		second_largest = max(second_largest, min(largest, sample_luminance));
+		largest = max(largest, sample_luminance);
+	}
+	return second_largest;
+}
+
 void svgf_temporal_main() {
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = imageSize(current_signal_output);
@@ -296,22 +329,26 @@ void svgf_temporal_main() {
 	current_view_z = abs(current_view_z);
 	vec3 current_normal = svgf_decode_normal(current_encoded_normal);
 	bool current_surface_valid = svgf_valid_view_z(current_view_z);
+	bool interleaved = (params.control.x & SVGF_CONTROL_INTERLEAVED) != 0u && current_surface_valid && !current_dynamic;
+	int diffuse_stride = int(params.control.y);
+	bool performance = diffuse_stride == 4;
 	vec2 screen_size = frame_data.screen_size.xy;
-	vec2 motion = texelFetch(sampler2D(motion_input, nearest_sampler), pixel * 2, 0).xy;
+	vec2 motion = texelFetch(sampler2D(motion_input, nearest_sampler), pixel * diffuse_stride, 0).xy;
 	if (!svgf_finite_vec2(motion)) {
 		motion = vec2(0.0);
 	}
 
-	vec3 accumulated_history = vec3(0.0);
+	float motion_pixels = length(motion * screen_size);
+	vec4 accumulated_history = vec4(0.0);
 	vec2 accumulated_moments = vec2(0.0);
 	float accumulated_history_length = 0.0;
 	float accumulated_normal_agreement = 0.0;
 	float history_weight_sum = 0.0;
 	if ((params.control.x & 1u) != 0u && current_surface_valid) {
-		vec2 current_uv = (vec2(pixel * 2) + 0.5) / screen_size;
+		vec2 current_uv = (vec2(pixel * diffuse_stride) + 0.5) / screen_size;
 		// Reduce jitter at rest to avoid blurring contact shadows during reprojection.
 		vec2 jitter_delta = (frame_data.taa_jitter.zw - frame_data.taa_jitter.xy) * 0.5;
-		float jitter_weight = mix(1.0 / 3.0, 1.0, smoothstep(0.0, 1.0, length(motion * screen_size)));
+		float jitter_weight = diffuse_stride == 1 || current_dynamic ? 1.0 : mix(2.0 / (3.0 * float(diffuse_stride)), 1.0, smoothstep(0.0, 1.0, motion_pixels));
 		vec2 previous_uv = current_uv + motion + jitter_delta * jitter_weight;
 		vec3 current_view_position;
 		if (svgf_finite_vec2(previous_uv) && svgf_reconstruct_view(frame_data.current_inv_projection, current_uv, current_view_z, (params.control.w & 1u) != 0u, current_view_position)) {
@@ -319,7 +356,7 @@ void svgf_temporal_main() {
 			vec3 current_normal_previous_view = transpose(mat3(frame_data.previous_view_to_world)) * current_normal;
 			float expected_previous_view_z = -expected_previous_position.z;
 			if (svgf_valid_view_z(expected_previous_view_z)) {
-				vec2 previous_texel = (previous_uv * screen_size - 0.5) * 0.5;
+				vec2 previous_texel = (previous_uv * screen_size - 0.5) / float(diffuse_stride);
 				bool previous_texel_in_range = svgf_finite_vec2(previous_texel) &&
 						all(greaterThanEqual(previous_texel, vec2(-1.0))) && all(lessThanEqual(previous_texel, vec2(size)));
 				if (previous_texel_in_range) {
@@ -341,7 +378,7 @@ void svgf_temporal_main() {
 								continue;
 							}
 
-							accumulated_history += max(history_signal.rgb, vec3(0.0)) * tap_weight;
+							accumulated_history += max(history_signal, vec4(0.0)) * tap_weight;
 							accumulated_moments += tap_moments * tap_weight;
 							accumulated_history_length += tap_history_length * tap_weight;
 							accumulated_normal_agreement += tap_normal_agreement * tap_weight;
@@ -353,21 +390,45 @@ void svgf_temporal_main() {
 		}
 	}
 
+	if (interleaved) {
+		// Use unnormalized history length so partial footprints rely more on world GI.
+		float support = smoothstep(0.0, min(5.0, params.atrous.w), accumulated_history_length);
+		float reference = current_signal.a * DIFFUSE_SIGNAL_SCALE;
+		float gain = min((reference + 1e-8) / (svgf_luminance(current_signal.rgb) + 1e-8), 8.0);
+		current_signal.rgb *= mix(1.0, gain, 0.75 * (1.0 - support));
+	}
+
+	if (current_dynamic && current_surface_valid) {
+		float reference_luminance = current_signal.a * DIFFUSE_SIGNAL_SCALE;
+		if (history_weight_sum > 1e-5) {
+			float history_luminance = svgf_luminance(accumulated_history.rgb) / history_weight_sum;
+			float history_length = accumulated_history_length / history_weight_sum;
+			reference_luminance = max(reference_luminance, history_luminance * smoothstep(1.0, 5.0, history_length));
+		}
+		float luminance_limit = max(0.016 * DIFFUSE_SIGNAL_SCALE, 8.0 * reference_luminance);
+		float current_luminance = svgf_luminance(current_signal.rgb);
+		if (current_luminance > luminance_limit) {
+			// An isolated high-energy ray should not seed history on a newly visible surface.
+			float neighbor_luminance = svgf_dynamic_neighbor_luminance(pixel, size, current_view_z, current_normal);
+			luminance_limit = max(luminance_limit, 2.0 * neighbor_luminance);
+			current_signal.rgb *= min(1.0, luminance_limit / current_luminance);
+		}
+	}
 	float current_moment_luminance = min(svgf_filter_luminance(current_signal.rgb), MOMENT_LUMINANCE_MAX);
 	vec4 output_signal = current_signal;
 	vec2 output_moments = vec2(current_moment_luminance, current_moment_luminance * current_moment_luminance);
 	float history_length = current_surface_valid ? 1.0 : 0.0;
 	if (current_surface_valid && history_weight_sum > 1e-5) {
-		vec3 history_signal = accumulated_history / history_weight_sum;
+		vec3 history_signal = accumulated_history.rgb / history_weight_sum;
 		vec2 previous_moments = accumulated_moments / history_weight_sum;
 		float previous_history_length = accumulated_history_length / history_weight_sum;
-		float reprojection_quality = sqrt(clamp(history_weight_sum, 0.0, 1.0));
+		float support = clamp(history_weight_sum, 0.0, 1.0);
 		float base_alpha = 1.0 / params.atrous.w;
 
 		float probe_lighting_response = smoothstep(0.1, 0.6, current_encoded_normal.a);
 		float original_history_luminance = svgf_luminance(history_signal);
-		bool rotating = current_dynamic && accumulated_normal_agreement < 0.99995 * history_weight_sum;
-		float maximum_lighting_alpha = rotating ? 0.25 : 0.125;
+		bool rotating = current_dynamic && accumulated_normal_agreement < 0.9975 * history_weight_sum;
+		float maximum_lighting_alpha = rotating ? 0.25 : (performance ? 1.0 / 6.0 : 0.125);
 
 		// Interpolate update rates so lighting changes can shorten a mature history.
 		float maximum_history_length = 1.0 / mix(base_alpha, max(base_alpha, maximum_lighting_alpha), probe_lighting_response);
@@ -375,7 +436,7 @@ void svgf_temporal_main() {
 		float lighting_response = 0.0;
 		vec3 neighborhood_center;
 		vec3 neighborhood_extent;
-		if ((probe_lighting_response > 0.0 || (rotating && abs(svgf_luminance(current_signal.rgb) - original_history_luminance) > 0.15 * original_history_luminance)) && svgf_temporal_neighborhood(current_signal.rgb, neighborhood_center, neighborhood_extent)) {
+		if (current_dynamic && (probe_lighting_response > 0.0 || (rotating && abs(svgf_luminance(current_signal.rgb) - original_history_luminance) > 0.15 * original_history_luminance)) && svgf_temporal_neighborhood(current_signal.rgb, -current_view_z, neighborhood_center, neighborhood_extent)) {
 			float neighborhood_luminance = max(svgf_luminance(svgf_ycocg_to_rgb(neighborhood_center)), 0.0);
 			float spatial_noise = dot(neighborhood_extent, vec3(1.0, 0.1404, 0.4304));
 			float temporal_noise = sqrt(max(previous_moments.y - previous_moments.x * previous_moments.x, 0.0)) / MOMENT_LUMINANCE_SCALE;
@@ -386,16 +447,32 @@ void svgf_temporal_main() {
 			float luminance_threshold = max(3.0 * max(spatial_noise, temporal_noise), max(neighborhood_luminance, original_history_luminance) * 0.15 + 1e-6);
 			float disagreement = abs(neighborhood_luminance - original_history_luminance) / luminance_threshold;
 			lighting_response = maximum_lighting_alpha * smoothstep(1.0, 2.0, disagreement);
-			if (!current_dynamic) {
-				lighting_response *= probe_lighting_response;
-			}
-
 			maximum_history_length = min(maximum_history_length, 1.0 / max(lighting_response, 1.0 / maximum_history_length));
 		}
-		float advanced_history_length = previous_history_length + 1.0;
-		history_length = max(1.0, min(advanced_history_length, maximum_history_length) * reprojection_quality);
-		float signal_alpha = max(1.0 / max(history_length, 1.0), lighting_response);
-		output_signal.rgb = mix(history_signal, current_signal.rgb, signal_alpha);
+		float signal_alpha;
+		if (current_dynamic) {
+			history_length = svgf_advance_dynamic_history(previous_history_length, maximum_history_length, support, signal_alpha);
+		} else {
+			float reprojection_quality = performance ? pow(support, interleaved ? 1.0 / 16.0 : 1.0 / 4.0) : sqrt(support);
+			history_length = max(1.0, min(previous_history_length + 1.0, maximum_history_length) * reprojection_quality);
+			signal_alpha = 1.0 / history_length;
+		}
+		signal_alpha = max(signal_alpha, lighting_response);
+		float diffuse_alpha = signal_alpha;
+		if (interleaved) {
+			float previous_reference = accumulated_history.a / history_weight_sum;
+			output_signal.a = mix(previous_reference, current_signal.a, signal_alpha);
+			float delta = current_signal.a - previous_reference;
+			float change = abs(delta) / max(max(current_signal.a, previous_reference), 1e-5);
+			float stationary = 1.0 - smoothstep(0.05, 0.75, motion_pixels);
+			float stable = stationary * smoothstep(24.0, 60.0, history_length) * (1.0 - smoothstep(0.15, 0.3, change));
+			diffuse_alpha = signal_alpha * mix(1.0, 0.35, stable);
+
+			// Compensate for the slower diffuse update when world lighting changes.
+			float relative_change = clamp(delta / (previous_reference + 1e-5), -0.25, 0.25);
+			history_signal *= 1.0 + (signal_alpha - diffuse_alpha) * relative_change;
+		}
+		output_signal.rgb = mix(history_signal, current_signal.rgb, diffuse_alpha);
 		output_moments = mix(max(previous_moments, vec2(0.0)), vec2(current_moment_luminance, current_moment_luminance * current_moment_luminance), signal_alpha);
 	}
 
@@ -404,7 +481,6 @@ void svgf_temporal_main() {
 		output_moments = vec2(current_moment_luminance, current_moment_luminance * current_moment_luminance);
 	}
 	output_moments = clamp(output_moments, vec2(0.0), vec2(FP16_MAX));
-	output_signal.a = current_signal.a;
 	imageStore(current_signal_output, pixel, output_signal);
 	imageStore(current_moments_output, pixel, vec4(output_moments, 0.0, 0.0));
 	current_encoded_normal.a = history_length / HISTORY_LENGTH_STORAGE_SCALE;
@@ -429,18 +505,20 @@ void svgf_fix_short_history(ivec2 pixel, ivec2 size, float history_length, vec3 
 	float center_view_z = abs(signed_view_z);
 	bool center_dynamic = signed_view_z < 0.0;
 	bool orthographic = (params.control.w & 1u) != 0u;
-	vec2 center_uv = (vec2(pixel * 2) + 0.5) / frame_data.screen_size.xy;
+	int diffuse_stride = int(params.control.y);
+	vec2 center_uv = (vec2(pixel * diffuse_stride) + 0.5) / frame_data.screen_size.xy;
 	vec3 center_view_position;
 	if (!svgf_reconstruct_view(frame_data.current_inv_projection, center_uv, center_view_z, orthographic, center_view_position)) {
 		return;
 	}
 	vec3 center_normal_view = normalize(transpose(mat3(frame_data.current_view_to_world)) * center_normal_world);
-	int stride = max(int(round(float(params.control.y) / (1.0 + history_length))), 1);
+	float base_stride = (params.control.x & SVGF_CONTROL_INTERLEAVED) != 0u ? 32.0 : 14.0;
+	int stride = max(int(round(base_stride / (float(diffuse_stride) * (1.0 + history_length)))), 1);
 	float plane_threshold = max(0.001, params.atrous.y * (orthographic ? 1.0 : center_view_z));
 	float weight_sum = 1.0;
 	for (int y = -2; y <= 2; y++) {
 		for (int x = -2; x <= 2; x++) {
-			if (x == 0 && y == 0) {
+			if ((x == 0 && y == 0) || (diffuse_stride == 4 && x * x + y * y > 4)) {
 				continue;
 			}
 			ivec2 tap = svgf_mirror_pixel(pixel + ivec2(x, y) * stride, size);
@@ -449,15 +527,18 @@ void svgf_fix_short_history(ivec2 pixel, ivec2 size, float history_length, vec3 
 				continue;
 			}
 			if (!center_dynamic) {
-				vec2 uv = (vec2(tap * 2) + 0.5) / frame_data.screen_size.xy;
+				vec2 uv = (vec2(tap * diffuse_stride) + 0.5) / frame_data.screen_size.xy;
 				vec3 view_position;
 				if (!svgf_reconstruct_view(frame_data.current_inv_projection, uv, sample_z, orthographic, view_position) || abs(dot(view_position - center_view_position, center_normal_view)) >= plane_threshold) {
 					continue;
 				}
 			}
-			vec3 encoded = texelFetch(sampler2D(history_fix_normal_input, nearest_sampler), tap, 0).xyz;
-			vec3 normal = normalize(encoded * 2.0 - 1.0);
+			vec4 encoded = texelFetch(sampler2D(history_fix_normal_input, nearest_sampler), tap, 0);
+			vec3 normal = svgf_decode_normal(encoded);
 			float weight = pow(max(dot(center_normal_world, normal), 0.0), params.atrous.x);
+			if ((params.control.x & SVGF_CONTROL_INTERLEAVED) != 0u && !center_dynamic) {
+				weight *= mix(1.0, 5.0, smoothstep(1.0, 8.0, encoded.a * HISTORY_LENGTH_STORAGE_SCALE));
+			}
 			if (weight > 1e-4) {
 				signal += texelFetch(sampler2D(history_fix_signal_input, nearest_sampler), tap, 0).rgb * weight;
 				moments += texelFetch(sampler2D(history_fix_moments_input, nearest_sampler), tap, 0).xy * weight;
@@ -692,13 +773,14 @@ void svgf_atrous_main() {
 	float luminance_domain_scale = MOMENT_LUMINANCE_SCALE;
 	float luminance_scale = (params.tuning.w * sqrt(max(center_variance, params.atrous.z)) + luminance_domain_scale * 1e-4) * history_fix_relaxation;
 
-#if ATROUS_STEP_SIZE >= 4
-	// Use the measured variance to keep coarse taps from blurring dark contact edges.
-	float relative_luminance_scale = params.tuning.w * sqrt(max(center_variance, 0.0)) + 0.35 * max(center_luminance, 1e-4);
-	luminance_scale = mix(luminance_scale, min(luminance_scale, relative_luminance_scale), temporal_confidence);
-#endif
+	bool reduced_resolution = params.control.y > 1u;
+	int filter_step = reduced_resolution ? step_width * 2 : step_width;
+	if (filter_step >= 8) {
+		float relative_luminance_scale = params.tuning.w * sqrt(max(center_variance, 0.0)) + 0.35 * max(center_luminance, 1e-4);
+		luminance_scale = mix(luminance_scale, min(luminance_scale, relative_luminance_scale), temporal_confidence);
+	}
 
-	float normal_power = params.atrous.x * sqrt(float(step_width * 2)) * mix(0.5, 1.0, temporal_confidence);
+	float normal_power = params.atrous.x * sqrt(float(filter_step)) * mix(0.5, 1.0, temporal_confidence);
 
 	float center_weight = kernel[0] * kernel[0];
 	vec3 signal_sum = center_signal.rgb * center_weight;
@@ -718,7 +800,7 @@ void svgf_atrous_main() {
 			abs(gradient_left) < abs(gradient_right) ? gradient_left : gradient_right,
 			abs(gradient_up) < abs(gradient_down) ? gradient_up : gradient_down);
 	float plane_threshold = max(0.001, params.atrous.y * (((params.control.w & 1u) != 0u) ? 1.0 : center_view_z));
-	plane_threshold *= 1.0 + 0.5 * sqrt(float(step_width * 2));
+	plane_threshold *= 1.0 + 0.5 * sqrt(float(filter_step));
 
 	for (int y = -1; y <= 1; y++) {
 		for (int x = -1; x <= 1; x++) {
@@ -772,8 +854,7 @@ void svgf_atrous_main() {
 	if (weight_sum > 1e-5) {
 		output_signal = signal_sum / weight_sum;
 		output_variance = variance_sum / (weight_sum * weight_sum);
-		if (first_iteration) {
-			// Approximate the variance reduction of the skipped one-pixel filter.
+		if (first_iteration && reduced_resolution) {
 			output_variance *= center_weight / weight_sum;
 		}
 	}
