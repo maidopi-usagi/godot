@@ -2554,6 +2554,28 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_from_extension(uint64
 	return TextureID(tex_info);
 }
 
+VkResult RenderingDeviceDriverVulkan::_create_shared_image_view(const TextureInfo &p_owner, VkImageViewCreateInfo p_view_info, VkImageView *r_view) {
+	VkImageViewUsageCreateInfo usage_info = {};
+	if (p_view_info.format != p_owner.vk_view_create_info.format && enabled_device_extension_names.has(VK_KHR_MAINTENANCE_2_EXTENSION_NAME)) {
+		VkFormatProperties properties = {};
+		vkGetPhysicalDeviceFormatProperties(physical_device, p_view_info.format, &properties);
+		const VkFormatFeatureFlags supported_flags = p_owner.vk_create_info.tiling == VK_IMAGE_TILING_LINEAR ? properties.linearTilingFeatures : properties.optimalTilingFeatures;
+
+		usage_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+		usage_info.pNext = p_view_info.pNext;
+		usage_info.usage = p_owner.vk_create_info.usage;
+		if (!(supported_flags & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+			usage_info.usage &= ~uint32_t(VK_IMAGE_USAGE_STORAGE_BIT);
+		}
+		if (!(supported_flags & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+			usage_info.usage &= ~uint32_t(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+		}
+		p_view_info.pNext = &usage_info;
+	}
+
+	return vkCreateImageView(vk_device, &p_view_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE_VIEW), r_view);
+}
+
 RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared(TextureID p_original_texture, const TextureView &p_view) {
 	const TextureInfo *owner_tex_info = (const TextureInfo *)p_original_texture.id;
 #ifdef DEBUG_ENABLED
@@ -2566,34 +2588,8 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared(TextureID p_or
 	image_view_create_info.components.b = (VkComponentSwizzle)p_view.swizzle_b;
 	image_view_create_info.components.a = (VkComponentSwizzle)p_view.swizzle_a;
 
-	if (enabled_device_extension_names.has(VK_KHR_MAINTENANCE_2_EXTENSION_NAME)) {
-		// May need to make VK_KHR_maintenance2 mandatory and thus has Vulkan 1.1 be our minimum supported version
-		// if we require setting this information. Vulkan 1.0 may simply not care.
-		if (image_view_create_info.format != owner_tex_info->vk_view_create_info.format) {
-			VkImageViewUsageCreateInfo *usage_info = ALLOCA_SINGLE(VkImageViewUsageCreateInfo);
-			*usage_info = {};
-			usage_info->sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
-			usage_info->usage = owner_tex_info->vk_create_info.usage;
-
-			// Certain features may not be available for the format of the view.
-			{
-				VkFormatProperties properties = {};
-				vkGetPhysicalDeviceFormatProperties(physical_device, RD_TO_VK_FORMAT[p_view.format], &properties);
-				const VkFormatFeatureFlags &supported_flags = owner_tex_info->vk_create_info.tiling == VK_IMAGE_TILING_LINEAR ? properties.linearTilingFeatures : properties.optimalTilingFeatures;
-				if ((usage_info->usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(supported_flags & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
-					usage_info->usage &= ~uint32_t(VK_IMAGE_USAGE_STORAGE_BIT);
-				}
-				if ((usage_info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(supported_flags & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
-					usage_info->usage &= ~uint32_t(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-				}
-			}
-
-			image_view_create_info.pNext = usage_info;
-		}
-	}
-
 	VkImageView new_vk_image_view = VK_NULL_HANDLE;
-	VkResult err = vkCreateImageView(vk_device, &image_view_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE_VIEW), &new_vk_image_view);
+	VkResult err = _create_shared_image_view(*owner_tex_info, image_view_create_info, &new_vk_image_view);
 	ERR_FAIL_COND_V_MSG(err, TextureID(), vformat("Couldn't create Vulkan image view for shared texture (VkResult error %d).", err));
 
 	// Bookkeep.
@@ -2646,7 +2642,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared_from_slice(Tex
 	image_view_create_info.subresourceRange.layerCount = p_layers;
 
 	VkImageView new_vk_image_view = VK_NULL_HANDLE;
-	VkResult err = vkCreateImageView(vk_device, &image_view_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE_VIEW), &new_vk_image_view);
+	VkResult err = _create_shared_image_view(*owner_tex_info, image_view_create_info, &new_vk_image_view);
 	ERR_FAIL_COND_V_MSG(err, TextureID(), vformat("Couldn't create Vulkan image view for shared texture from slice (VkResult error %d).", err));
 
 	// Bookkeep.
