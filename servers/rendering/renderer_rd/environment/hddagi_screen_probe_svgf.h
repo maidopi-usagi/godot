@@ -76,7 +76,7 @@ public:
 
 	static bool is_supported();
 	static constexpr uint32_t get_atrous_iteration_count(Quality p_quality) {
-		return p_quality == QUALITY_LOW ? 2u : (p_quality == QUALITY_MEDIUM ? 3u : 5u);
+		return p_quality == QUALITY_LOW ? 1u : (p_quality == QUALITY_MEDIUM ? 2u : 4u);
 	}
 
 	Error denoise(uint32_t p_view_id, const FrameSettings &p_frame, const Resources &p_resources);

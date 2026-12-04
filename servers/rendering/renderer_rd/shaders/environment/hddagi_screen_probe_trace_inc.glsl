@@ -1,4 +1,4 @@
-#if defined(MODE_DIRECTIONAL_TRACE) || defined(MODE_SPECULAR_TRACE)
+#if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE)
 vec3 sample_environment(vec3 ray_direction_view) {
 	if (params.sky_mode == SCREEN_PROBE_SKY_COLOR) {
 		return max(params.sky_color.rgb * params.sky_energy, vec3(0.0));
@@ -28,7 +28,7 @@ vec3 sample_environment(vec3 ray_direction_view) {
 }
 #endif
 
-#if defined(MODE_DIRECTIONAL_TRACE) || defined(MODE_SPECULAR_TRACE)
+#if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE)
 
 #ifdef MODE_SPECULAR_TRACE
 bool detail_trace_geometric_normal(ivec2 pixel, vec3 center_view, vec3 shading_normal_view, bool shading_normal_valid, out vec3 r_normal_view) {
@@ -237,7 +237,7 @@ bool trace_screen_detail(vec3 origin_view, vec3 ray_direction_view, float distan
 
 #endif
 
-#if defined(MODE_DIRECTIONAL_TRACE) || defined(MODE_SPECULAR_TRACE)
+#if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE)
 
 uvec2 load_voxel_cascade(ivec3 position) {
 	return imageLoad(hddagi_voxel_cascades, position).rg;
@@ -254,19 +254,6 @@ uint load_voxel_neighbours(ivec3 position) {
 uint load_voxel_disocclusion(ivec3 position) {
 	return hddagi_unpack_disocclusion(load_voxel_neighbours(position));
 }
-
-#ifdef MODE_DIRECTIONAL_TRACE
-bool load_probe_surface(ivec2 probe_position, out ivec2 r_screen_position, out float r_depth, out vec3 r_normal) {
-	uvec4 packed = imageLoad(screen_probe_surface_input, probe_position);
-	if (all(equal(packed.xy, uvec2(0xffffffffu)))) {
-		return false;
-	}
-	r_screen_position = ivec2(packed.xy);
-	r_depth = uintBitsToFloat(packed.z);
-	r_normal = unpack_surface_normal(packed.w);
-	return r_depth > 0.0 && all(greaterThanEqual(r_screen_position, ivec2(0))) && all(lessThan(r_screen_position, params.screen_size));
-}
-#endif
 
 #ifdef MODE_SPECULAR_TRACE
 bool specular_ray_in_front_of_depth(vec3 view_position, float tolerance) {
@@ -309,29 +296,18 @@ bool trace_ray_hdda(vec3 ray_origin, vec3 ray_direction, int first_cascade, bool
 
 		ivec3 initial_cell = cell;
 		bool skip_initial = exclude_initial_cell && !crossed_cascade;
-		ivec3 cascade_offset = ivec3(0, grid_size.y / HDDAGI_REGION_SIZE * cascade, 0);
-		ivec3 cached_region = ivec3(-1);
-		ivec3 cached_block = ivec3(-1);
-		uint region_bits = 0u;
-		uvec2 block_bits = uvec2(0u);
+		ivec3 cascade_offset = ivec3(0, grid_size.y * cascade, 0);
 		while (true) {
-			ivec3 region = cell >> 3;
-			ivec3 block = cell >> 2;
-			if (any(notEqual(region, cached_region))) {
-				region_bits = load_voxel_region(((region + region_offset) & (grid_size / 8 - 1)) + cascade_offset);
-				cached_region = region;
-			}
+			ivec3 wrapped = ((cell + region_offset * HDDAGI_REGION_SIZE) & (grid_size - 1)) + cascade_offset;
+			uint region_bits = load_voxel_region(wrapped >> 3);
 
 			int level = 3;
 			if (region_bits != 0u) {
 				level = 2;
-				ivec3 local_block = block & 1;
+				ivec3 local_block = (cell >> 2) & 1;
 				int block_index = local_block.x + 2 * local_block.y + 4 * local_block.z;
 				if ((region_bits & (1u << block_index)) != 0u) {
-					if (any(notEqual(block, cached_block))) {
-						block_bits = load_voxel_cascade(((block + 2 * region_offset) & (grid_size / 4 - 1)) + 2 * cascade_offset);
-						cached_block = block;
-					}
+					uvec2 block_bits = load_voxel_cascade(wrapped >> 2);
 					ivec3 local_cell = cell & 3;
 					int index = local_cell.x + 4 * local_cell.y + 16 * local_cell.z;
 					uint word = index < 32 ? block_bits.x : block_bits.y;
@@ -371,7 +347,7 @@ bool trace_ray_hdda(vec3 ray_origin, vec3 ray_direction, int first_cascade, bool
 
 #endif
 
-#if defined(MODE_DIRECTIONAL_TRACE) || defined(MODE_RESOLVE)
+#if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_RESOLVE)
 ivec3 light_texture_position(ivec3 light_cell, int cascade) {
 	ivec3 read_cell = (light_cell + hddagi.cascades[cascade].region_world_offset * HDDAGI_REGION_SIZE) & (hddagi.grid_size - 1);
 	return read_cell + ivec3(0, hddagi.grid_size.y * cascade, 0);
@@ -415,7 +391,7 @@ bool query_endpoint_radiance(vec3 camera_relative_endpoint, vec3 endpoint_normal
 }
 #endif
 
-#if defined(MODE_DIRECTIONAL_TRACE) || defined(MODE_SPECULAR_TRACE)
+#if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE)
 
 bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origin_normal, vec3 ray_direction_view, out vec3 r_radiance, out float r_hit_distance, out float r_hit_cell_size) {
 	r_hit_distance = 0.0;
@@ -432,7 +408,7 @@ bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origi
 	vec3 trace_direction_world = camera_basis * ray_direction_view;
 	vec3 trace_normal_world = camera_basis * origin_normal;
 
-#ifdef MODE_DIRECTIONAL_TRACE
+#ifdef MODE_DIRECTIONAL_RAYS
 	vec3 endpoint_view;
 	vec3 endpoint_normal_view;
 	if (trace_screen_detail(origin_view, ray_direction_view, SCREEN_PROBE_DETAIL_TRACE_MAX_DISTANCE, endpoint_view, endpoint_normal_view) &&

@@ -3421,19 +3421,15 @@ void GI::init(SkyRD *p_sky) {
 	{
 		Vector<String> screen_probe_modes;
 		screen_probe_modes.push_back("\n#define MODE_SURFACE\n");
-		for (int i = 0; i < HDDAGIShader::DIRECTIONAL_TRACE_VARIANT_COUNT; i++) {
-			String defines = "\n#define MODE_DIRECTIONAL_TRACE\n";
-			if (i & HDDAGIShader::DIRECTIONAL_TRACE_IMPORTANCE) {
-				defines += "#define MODE_DIRECTIONAL_TRACE_IMPORTANCE\n";
-			}
-			if (i & HDDAGIShader::DIRECTIONAL_TRACE_ADAPTIVE) {
-				defines += "#define MODE_ADAPTIVE\n";
-			}
-			if (i & HDDAGIShader::DIRECTIONAL_TRACE_MULTISAMPLE) {
-				defines += "#define MODE_MULTISAMPLE\n";
-			}
-			screen_probe_modes.push_back(defines);
-		}
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_REPROJECT\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_REPROJECT\n#define MODE_ADAPTIVE\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_TRACE\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_TRACE\n#define MODE_MULTISAMPLE\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_ACCUMULATE\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_GUIDE\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_TRACE\n#define MODE_GUIDED\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_ACCUMULATE\n#define MODE_GUIDED\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_ACCUMULATE\n#define MODE_DIRECTIONAL_TRACE_IMPORTANCE\n#define MODE_MULTISAMPLE\n");
 		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_IRRADIANCE\n");
 		screen_probe_modes.push_back("\n#define MODE_RESOLVE\n");
 		screen_probe_modes.push_back("\n#define MODE_RESOLVE\n#define MODE_SVGF_PREPARE\n");
@@ -3479,7 +3475,9 @@ void GI::init(SkyRD *p_sky) {
 		}
 		const HDDAGIShader::ScreenProbeMode required_modes[] = {
 			HDDAGIShader::SCREEN_PROBE_MODE_SURFACE,
+			HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_REPROJECT,
 			HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE,
+			HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_ACCUMULATE,
 			HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_IRRADIANCE,
 			HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE,
 			HDDAGIShader::SCREEN_PROBE_MODE_APPLY,

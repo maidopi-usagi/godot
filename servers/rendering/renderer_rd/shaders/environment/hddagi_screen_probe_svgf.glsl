@@ -33,6 +33,7 @@ layout(set = 1, binding = 0, std140) uniform FrameData {
 	mat4 current_view_to_world;
 	mat4 previous_view_to_world;
 	vec4 taa_jitter;
+	vec4 screen_size;
 }
 frame_data;
 
@@ -222,6 +223,8 @@ bool svgf_history_tap_valid(ivec2 tap_pos, ivec2 size, bool current_dynamic, vec
 		ivec2 screen_size = textureSize(sampler2D(motion_input, nearest_sampler), 0);
 		tap_uv = (vec2(specular_surface_pixel(tap_pos, size, screen_size, packed_view_z)) + 0.5) / vec2(screen_size);
 	}
+#else
+	tap_uv = (vec2(tap_pos * 2) + 0.5) / frame_data.screen_size.xy;
 #endif
 	vec3 previous_position;
 	if (!svgf_reconstruct_view(frame_data.previous_inv_projection, tap_uv, previous_view_z, (params.control.w & 2u) != 0u, previous_position)) {
@@ -293,7 +296,8 @@ void svgf_temporal_main() {
 	current_view_z = abs(current_view_z);
 	vec3 current_normal = svgf_decode_normal(current_encoded_normal);
 	bool current_surface_valid = svgf_valid_view_z(current_view_z);
-	vec2 motion = texelFetch(sampler2D(motion_input, nearest_sampler), pixel, 0).xy;
+	vec2 screen_size = frame_data.screen_size.xy;
+	vec2 motion = texelFetch(sampler2D(motion_input, nearest_sampler), pixel * 2, 0).xy;
 	if (!svgf_finite_vec2(motion)) {
 		motion = vec2(0.0);
 	}
@@ -304,15 +308,18 @@ void svgf_temporal_main() {
 	float accumulated_normal_agreement = 0.0;
 	float history_weight_sum = 0.0;
 	if ((params.control.x & 1u) != 0u && current_surface_valid) {
-		vec2 current_uv = (vec2(pixel) + 0.5) / vec2(size);
-		vec2 previous_uv = current_uv + motion + (frame_data.taa_jitter.zw - frame_data.taa_jitter.xy) * 0.5;
+		vec2 current_uv = (vec2(pixel * 2) + 0.5) / screen_size;
+		// Reduce jitter at rest to avoid blurring contact shadows during reprojection.
+		vec2 jitter_delta = (frame_data.taa_jitter.zw - frame_data.taa_jitter.xy) * 0.5;
+		float jitter_weight = mix(1.0 / 3.0, 1.0, smoothstep(0.0, 1.0, length(motion * screen_size)));
+		vec2 previous_uv = current_uv + motion + jitter_delta * jitter_weight;
 		vec3 current_view_position;
 		if (svgf_finite_vec2(previous_uv) && svgf_reconstruct_view(frame_data.current_inv_projection, current_uv, current_view_z, (params.control.w & 1u) != 0u, current_view_position)) {
 			vec3 expected_previous_position = (frame_data.current_view_to_previous_view * vec4(current_view_position, 1.0)).xyz;
 			vec3 current_normal_previous_view = transpose(mat3(frame_data.previous_view_to_world)) * current_normal;
 			float expected_previous_view_z = -expected_previous_position.z;
 			if (svgf_valid_view_z(expected_previous_view_z)) {
-				vec2 previous_texel = previous_uv * vec2(size) - 0.5;
+				vec2 previous_texel = (previous_uv * screen_size - 0.5) * 0.5;
 				bool previous_texel_in_range = svgf_finite_vec2(previous_texel) &&
 						all(greaterThanEqual(previous_texel, vec2(-1.0))) && all(lessThanEqual(previous_texel, vec2(size)));
 				if (previous_texel_in_range) {
@@ -422,7 +429,7 @@ void svgf_fix_short_history(ivec2 pixel, ivec2 size, float history_length, vec3 
 	float center_view_z = abs(signed_view_z);
 	bool center_dynamic = signed_view_z < 0.0;
 	bool orthographic = (params.control.w & 1u) != 0u;
-	vec2 center_uv = (vec2(pixel) + 0.5) / vec2(size);
+	vec2 center_uv = (vec2(pixel * 2) + 0.5) / frame_data.screen_size.xy;
 	vec3 center_view_position;
 	if (!svgf_reconstruct_view(frame_data.current_inv_projection, center_uv, center_view_z, orthographic, center_view_position)) {
 		return;
@@ -442,7 +449,7 @@ void svgf_fix_short_history(ivec2 pixel, ivec2 size, float history_length, vec3 
 				continue;
 			}
 			if (!center_dynamic) {
-				vec2 uv = (vec2(tap) + 0.5) / vec2(size);
+				vec2 uv = (vec2(tap * 2) + 0.5) / frame_data.screen_size.xy;
 				vec3 view_position;
 				if (!svgf_reconstruct_view(frame_data.current_inv_projection, uv, sample_z, orthographic, view_position) || abs(dot(view_position - center_view_position, center_normal_view)) >= plane_threshold) {
 					continue;
@@ -685,13 +692,13 @@ void svgf_atrous_main() {
 	float luminance_domain_scale = MOMENT_LUMINANCE_SCALE;
 	float luminance_scale = (params.tuning.w * sqrt(max(center_variance, params.atrous.z)) + luminance_domain_scale * 1e-4) * history_fix_relaxation;
 
-#if ATROUS_STEP_SIZE >= 8
+#if ATROUS_STEP_SIZE >= 4
 	// Use the measured variance to keep coarse taps from blurring dark contact edges.
 	float relative_luminance_scale = params.tuning.w * sqrt(max(center_variance, 0.0)) + 0.35 * max(center_luminance, 1e-4);
 	luminance_scale = mix(luminance_scale, min(luminance_scale, relative_luminance_scale), temporal_confidence);
 #endif
 
-	float normal_power = params.atrous.x * sqrt(float(step_width)) * mix(0.5, 1.0, temporal_confidence);
+	float normal_power = params.atrous.x * sqrt(float(step_width * 2)) * mix(0.5, 1.0, temporal_confidence);
 
 	float center_weight = kernel[0] * kernel[0];
 	vec3 signal_sum = center_signal.rgb * center_weight;
@@ -711,7 +718,7 @@ void svgf_atrous_main() {
 			abs(gradient_left) < abs(gradient_right) ? gradient_left : gradient_right,
 			abs(gradient_up) < abs(gradient_down) ? gradient_up : gradient_down);
 	float plane_threshold = max(0.001, params.atrous.y * (((params.control.w & 1u) != 0u) ? 1.0 : center_view_z));
-	plane_threshold *= 1.0 + 0.5 * sqrt(float(step_width));
+	plane_threshold *= 1.0 + 0.5 * sqrt(float(step_width * 2));
 
 	for (int y = -1; y <= 1; y++) {
 		for (int x = -1; x <= 1; x++) {
@@ -765,6 +772,10 @@ void svgf_atrous_main() {
 	if (weight_sum > 1e-5) {
 		output_signal = signal_sum / weight_sum;
 		output_variance = variance_sum / (weight_sum * weight_sum);
+		if (first_iteration) {
+			// Approximate the variance reduction of the skipped one-pixel filter.
+			output_variance *= center_weight / weight_sum;
+		}
 	}
 	if (!svgf_finite_float(output_variance)) {
 		output_variance = center_variance;

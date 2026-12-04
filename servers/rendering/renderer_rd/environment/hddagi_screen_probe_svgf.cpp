@@ -48,20 +48,19 @@ enum SVGFMode {
 	SVGF_MODE_ATROUS_DIFFUSE_1,
 	SVGF_MODE_ATROUS_DIFFUSE_2,
 	SVGF_MODE_ATROUS_DIFFUSE_3,
-	SVGF_MODE_ATROUS_DIFFUSE_4,
 	SVGF_MODE_SPECULAR_RECONSTRUCT,
 	SVGF_MODE_SPECULAR_TEMPORAL,
 	SVGF_MODE_SPECULAR_SPATIAL,
 	SVGF_MODE_MAX,
 };
 
-static constexpr uint32_t MAX_ATROUS_ITERATION_COUNT = 5u;
+static constexpr uint32_t MAX_ATROUS_ITERATION_COUNT = 4u;
 static constexpr uint32_t SHARED_ATROUS_ITERATION_COUNT = 2u;
 static constexpr uint32_t DIFFUSE_ATROUS_GROUP_SIZE_X = 16u;
 static constexpr uint32_t DIFFUSE_ATROUS_GROUP_SIZE_Y = 8u;
-static_assert(SVGF_MODE_ATROUS_DIFFUSE_4 - SVGF_MODE_ATROUS_DIFFUSE_0 + 1 == MAX_ATROUS_ITERATION_COUNT);
+static_assert(SVGF_MODE_ATROUS_DIFFUSE_3 - SVGF_MODE_ATROUS_DIFFUSE_0 + 1 == MAX_ATROUS_ITERATION_COUNT);
 static constexpr uint32_t HISTORY_FIX_FRAME_COUNT = 3u;
-static constexpr uint32_t HISTORY_FIX_BASE_PIXEL_STRIDE = 14u;
+static constexpr uint32_t HISTORY_FIX_BASE_PIXEL_STRIDE = 7u;
 
 struct SVGFDenoisePreset {
 	float view_z_limit;
@@ -88,6 +87,7 @@ struct alignas(16) SVGFFrameData {
 	float current_view_to_world[16] = {};
 	float previous_view_to_world[16] = {};
 	float taa_jitter[4] = {};
+	float screen_size[4] = {};
 };
 
 struct alignas(16) SVGFPushConstant {
@@ -255,6 +255,8 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 			return error;
 		}
 
+		RenderingDevice *rd = RenderingDevice::get_singleton();
+		ERR_FAIL_NULL_V(rd, ERR_UNAVAILABLE);
 		ViewContext &view = views[p_view_id];
 		SVGFFrameData frame_data;
 		Projection raster_correction;
@@ -275,9 +277,10 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		frame_data.taa_jitter[1] = p_frame.taa_jitter.y;
 		frame_data.taa_jitter[2] = p_frame.previous_taa_jitter.x;
 		frame_data.taa_jitter[3] = p_frame.previous_taa_jitter.y;
+		const Size2i screen_size = rd->texture_size(p_resources.motion_vectors);
+		frame_data.screen_size[0] = screen_size.x;
+		frame_data.screen_size[1] = screen_size.y;
 
-		RenderingDevice *rd = RenderingDevice::get_singleton();
-		ERR_FAIL_NULL_V(rd, ERR_UNAVAILABLE);
 		RENDER_TIMESTAMP(p_frame.specular ? "HDDAGI GGX Scene Upload Begin" : "HDDAGI SVGF Scene Upload Begin");
 		error = rd->buffer_update(view.frame_data_buffer, 0, sizeof(frame_data), &frame_data);
 		if (error != OK) {
@@ -404,35 +407,30 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		}
 
 		rd->draw_command_begin_label("HDDAGI Screen Probe SVGF");
-		RD::ComputeListID compute_list = rd->compute_list_begin();
-
+		auto dispatch = [&](uint32_t p_mode, RID p_set, RID p_frame_set = RID()) {
+			RD::ComputeListID list = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(list, pipelines[p_mode]);
+			rd->compute_list_bind_uniform_set(list, p_set, 0);
+			if (p_frame_set.is_valid()) {
+				rd->compute_list_bind_uniform_set(list, p_frame_set, 1);
+			}
+			rd->compute_list_set_push_constant(list, &push_constant, sizeof(push_constant));
+			rd->compute_list_dispatch_threads(list, p_frame.size.x, p_frame.size.y, 1);
+			rd->compute_list_end();
+		};
 		if (specular_reconstruction) {
 			push_constant.control[2] = uint32_t(p_frame.quality) << 2u;
 			RENDER_TIMESTAMP("HDDAGI GGX Reconstruction");
-			rd->compute_list_bind_compute_pipeline(compute_list, pipelines[SVGF_MODE_SPECULAR_RECONSTRUCT]);
-			rd->compute_list_bind_uniform_set(compute_list, specular_reconstruct_set, 0);
-			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			rd->compute_list_dispatch_threads(compute_list, p_frame.size.x, p_frame.size.y, 1);
-			rd->compute_list_add_barrier(compute_list);
+			dispatch(SVGF_MODE_SPECULAR_RECONSTRUCT, specular_reconstruct_set);
 		}
 		RENDER_TIMESTAMP(p_frame.specular ? "HDDAGI GGX Temporal" : "HDDAGI SVGF Temporal");
-		rd->compute_list_bind_compute_pipeline(compute_list, pipelines[temporal_mode]);
-		rd->compute_list_bind_uniform_set(compute_list, temporal_set, 0);
-		rd->compute_list_bind_uniform_set(compute_list, temporal_frame_data_set, 1);
-		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-		rd->compute_list_dispatch_threads(compute_list, p_frame.size.x, p_frame.size.y, 1);
-		rd->compute_list_add_barrier(compute_list);
+		dispatch(temporal_mode, temporal_set, temporal_frame_data_set);
 
 		if (!p_frame.specular) {
 			RENDER_TIMESTAMP("HDDAGI SVGF History Fix");
 			push_constant.control[1] = HISTORY_FIX_BASE_PIXEL_STRIDE;
 			push_constant.control[2] = HISTORY_FIX_FRAME_COUNT;
-			rd->compute_list_bind_compute_pipeline(compute_list, pipelines[SVGF_MODE_HISTORY_FIX]);
-			rd->compute_list_bind_uniform_set(compute_list, history_fix_set, 0);
-			rd->compute_list_bind_uniform_set(compute_list, history_fix_frame_data_set, 1);
-			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			rd->compute_list_dispatch_threads(compute_list, p_frame.size.x, p_frame.size.y, 1);
-			rd->compute_list_add_barrier(compute_list);
+			dispatch(SVGF_MODE_HISTORY_FIX, history_fix_set, history_fix_frame_data_set);
 		}
 
 		for (uint32_t iteration = 0; iteration < iteration_count; iteration++) {
@@ -440,6 +438,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 			push_constant.control[1] = 1u << iteration;
 			push_constant.control[2] = (iteration == 0u ? 1u : 0u) | (iteration + 1u == iteration_count ? 2u : 0u) | (p_frame.specular ? uint32_t(p_frame.quality) << 2u : 0u);
 			const uint32_t atrous_mode = p_frame.specular ? uint32_t(SVGF_MODE_SPECULAR_SPATIAL) : SVGF_MODE_ATROUS_DIFFUSE_0 + iteration;
+			RD::ComputeListID compute_list = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(compute_list, pipelines[atrous_mode]);
 			rd->compute_list_bind_uniform_set(compute_list, atrous_sets[iteration], 0);
 			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
@@ -451,11 +450,8 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 			} else {
 				rd->compute_list_dispatch_threads(compute_list, p_frame.size.x, p_frame.size.y, 1);
 			}
-			if (iteration + 1u < iteration_count) {
-				rd->compute_list_add_barrier(compute_list);
-			}
+			rd->compute_list_end();
 		}
-		rd->compute_list_end();
 		RENDER_TIMESTAMP(p_frame.specular ? "HDDAGI GGX Denoise End" : "HDDAGI SVGF End");
 
 		rd->draw_command_end_label();

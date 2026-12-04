@@ -174,17 +174,24 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		return;
 	}
 	const uint32_t candidate_count = CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/screen_probe_candidate_count"), 1, 8);
-	const int trace_variant = (adaptive ? HDDAGIShader::DIRECTIONAL_TRACE_ADAPTIVE : 0) |
-			(candidate_count > 1 ? HDDAGIShader::DIRECTIONAL_TRACE_MULTISAMPLE : 0);
-	const int uniform_trace_mode = int(HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE) + trace_variant;
-	const int importance_trace_mode = uniform_trace_mode + HDDAGIShader::DIRECTIONAL_TRACE_IMPORTANCE;
+	const auto reproject_mode = adaptive ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_REPROJECT_ADAPTIVE : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_REPROJECT;
+	const auto uniform_trace_mode = candidate_count > 1 ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE_MULTISAMPLE : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE;
+	const auto importance_trace_mode = candidate_count > 1 ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_IMPORTANCE_MULTISAMPLE : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE_GUIDED;
 	const bool importance_requested = GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_importance_sampling");
-	const bool importance_sampling = importance_requested && hddagi->get_lightprobe_specular_texture().is_valid() && probe_pipelines[importance_trace_mode].is_valid();
+	const bool guide_available = probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_GUIDE].is_valid() && probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_ACCUMULATE_GUIDED].is_valid();
+	const bool importance_sampling = importance_requested && hddagi->get_lightprobe_specular_texture().is_valid() && probe_pipelines[importance_trace_mode].is_valid() && (candidate_count > 1 || guide_available);
+	const bool guided = importance_sampling && candidate_count == 1;
+	const bool combined_trace = importance_sampling && candidate_count > 1;
+	const auto accumulate_mode = guided ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_ACCUMULATE_GUIDED : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_ACCUMULATE;
 	if (importance_requested && !importance_sampling) {
 		WARN_PRINT_ONCE("HDDAGI importance sampling is unavailable; using uniform directional sampling.");
 	}
-	const int directional_trace_mode = importance_sampling ? importance_trace_mode : uniform_trace_mode;
-	const Size2i resolve_size = internal_size;
+	const auto directional_trace_mode = importance_sampling ? importance_trace_mode : uniform_trace_mode;
+	if (!probe_pipelines[reproject_mode].is_valid() || !probe_pipelines[directional_trace_mode].is_valid()) {
+		disable_hddagi_screen_probes(render_buffers);
+		return;
+	}
+	const Size2i resolve_size = (internal_size + Size2i(1, 1)) / 2;
 	const uint32_t detail_trace_quality = uint32_t(CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/screen_probe_detail_trace_quality"), 0, 2));
 	const uint32_t detail_trace_quality_flags = detail_trace_quality << HDDAGIShader::ScreenProbePushConstant::FLAG_DETAIL_TRACE_QUALITY_SHIFT;
 	const HDDAGIScreenProbeSVGF::Quality svgf_quality = static_cast<HDDAGIScreenProbeSVGF::Quality>(CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/screen_probe_denoiser_quality"), 0, int(HDDAGIScreenProbeSVGF::QUALITY_MAX) - 1));
@@ -317,6 +324,8 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		{ RB_TEX_HDDAGI_SCREEN_PROBE_RECEIVER_LUMINANCE, RD::DATA_FORMAT_R16G16_SFLOAT, receiver_size, view_count },
 		{ RB_TEX_HDDAGI_SCREEN_PROBE_RECEIVER_GEOMETRY, RD::DATA_FORMAT_R32G32B32A32_UINT, receiver_size, view_count },
 		{ RB_TEX_HDDAGI_SCREEN_PROBE_SURFACE, RD::DATA_FORMAT_R32G32B32A32_UINT, physical_probe_size, history_layers },
+		{ RB_TEX_HDDAGI_SCREEN_PROBE_REPROJECTION, RD::DATA_FORMAT_R32G32B32A32_UINT, physical_probe_size, view_count },
+		{ RB_TEX_HDDAGI_SCREEN_PROBE_WEIGHTS, RD::DATA_FORMAT_R32G32B32A32_SFLOAT, physical_probe_size, view_count },
 		{ RB_TEX_HDDAGI_SCREEN_PROBE_RESOLVED_RADIANCE, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, resolve_size, view_count },
 		{ RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_RADIANCE, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, directional_atlas_size, history_layers },
 		{ RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_HISTORY_AGE, RD::DATA_FORMAT_R8_UINT, physical_probe_size, history_layers },
@@ -527,6 +536,9 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	RID surface_sets[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID adaptive_mark_sets[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID adaptive_spawn_sets[RendererSceneRender::MAX_RENDER_VIEWS];
+	RID guide_sets[RendererSceneRender::MAX_RENDER_VIEWS];
+	RID reproject_sets[RendererSceneRender::MAX_RENDER_VIEWS];
+	RID accumulate_sets[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID directional_trace_sets[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID directional_trace_sky_sets[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID directional_irradiance_sets[RendererSceneRender::MAX_RENDER_VIEWS];
@@ -615,35 +627,65 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			adaptive_spawn_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[HDDAGIShader::SCREEN_PROBE_MODE_ADAPTIVE_SPAWN], 0, placement_uniforms);
 		}
 
-		LocalVector<RD::Uniform> directional_trace_uniforms = {
+		const RID reprojection = render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_REPROJECTION, v, 0);
+		const RID weights = render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_WEIGHTS, v, 0);
+		if (!reprojection.is_valid() || !weights.is_valid()) {
+			disable_hddagi_screen_probes(render_buffers);
+			return;
+		}
+		LocalVector<RD::Uniform> reproject_uniforms = {
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, surface),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, directional_radiance),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, hddagi->voxel_bits_tex),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, hddagi->voxel_region_tex),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, hddagi->voxel_data),
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 5, linear_sampler),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, hddagi->voxel_page_table),
-			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, hddagi_ubo),
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, rbgi->screen_probe_scene_data_ubo),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, detail_trace ? p_hiz_slices[v] : detail_hiz_fallback),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, normal_roughness),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, previous_directional_radiance),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 13, previous_surface),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, previous_directional_history_age),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, directional_history_age),
 			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, velocity),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 21, reprojection),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 22, weights),
 			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 23, previous_directional_lighting_response),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 24, directional_lighting_response),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 25, previous_directional_lighting_statistics),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 26, directional_lighting_statistics),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 28, receiver_luminance),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 29, receiver_geometry),
 		};
 		if (adaptive) {
-			directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, previous_adaptive_tiles));
+			reproject_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, previous_adaptive_tiles));
 		}
-		if (importance_sampling) {
+		reproject_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[reproject_mode], 0, reproject_uniforms);
+
+		LocalVector<RD::Uniform> directional_trace_uniforms = {
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, surface),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, directional_radiance),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 5, linear_sampler),
+			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, rbgi->screen_probe_scene_data_ubo),
+		};
+		LocalVector<RD::Uniform> accumulate_uniforms(directional_trace_uniforms);
+		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, hddagi->voxel_bits_tex));
+		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, hddagi->voxel_region_tex));
+		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, hddagi->voxel_data));
+		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, hddagi->voxel_page_table));
+		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, hddagi_ubo));
+		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, detail_trace ? p_hiz_slices[v] : detail_hiz_fallback));
+		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, normal_roughness));
+
+		LocalVector<RD::Uniform> &history_uniforms = combined_trace ? directional_trace_uniforms : accumulate_uniforms;
+		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, previous_directional_radiance));
+		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 21, reprojection));
+		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 22, weights));
+		if (guided) {
+			// Before convolution, the irradiance atlas is scratch for each bin's sample range.
+			history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, directional_irradiance));
+			LocalVector<RD::Uniform> guide_uniforms(history_uniforms);
+			guide_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, hddagi_ubo));
+			guide_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 27, hddagi->get_lightprobe_specular_texture()));
+			guide_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_GUIDE], 0, guide_uniforms);
+		}
+		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 24, directional_lighting_response));
+		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 25, previous_directional_lighting_statistics));
+		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 26, directional_lighting_statistics));
+		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 28, receiver_luminance));
+		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 29, receiver_geometry));
+		if (combined_trace) {
 			directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 27, hddagi->get_lightprobe_specular_texture()));
+		} else {
+			accumulate_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[accumulate_mode], 0, accumulate_uniforms);
 		}
 		directional_trace_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[directional_trace_mode], 0, directional_trace_uniforms);
 		directional_trace_sky_sets[v] = uniform_set_cache->get_cache(
@@ -676,7 +718,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, hddagi->voxel_page_table));
 		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 20, hddagi_ubo));
 		if (adaptive) {
-			resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, adaptive_tiles));
+			resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 13, adaptive_tiles));
 		}
 		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 14, directional_lighting_response));
 		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, receiver_luminance));
@@ -694,12 +736,11 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, nearest_sampler),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, ambient_output),
 			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, base_ambient),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, depth),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, normal_roughness),
+			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 6, rbgi->screen_probe_scene_data_ubo),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 7, linear_sampler),
 		};
-		if (short_range_ao) {
-			apply_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, depth));
-			apply_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, normal_roughness));
-			apply_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 6, rbgi->screen_probe_scene_data_ubo));
-		}
 		apply_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[raw_apply_mode], 0, apply_uniforms);
 		if (svgf_active) {
 			apply_uniforms[0] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, svgf_output[v]);
@@ -761,6 +802,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		if (adaptive) {
 			sets_valid = sets_valid && rd->uniform_set_is_valid(adaptive_mark_sets[v]) && rd->uniform_set_is_valid(adaptive_spawn_sets[v]);
 		}
+		sets_valid = sets_valid && rd->uniform_set_is_valid(reproject_sets[v]) && (!guided || rd->uniform_set_is_valid(guide_sets[v])) && (combined_trace || rd->uniform_set_is_valid(accumulate_sets[v]));
 		sets_valid = sets_valid && rd->uniform_set_is_valid(directional_trace_sets[v]) && rd->uniform_set_is_valid(directional_trace_sky_sets[v]) && rd->uniform_set_is_valid(directional_irradiance_sets[v]);
 
 		if (!sets_valid) {
@@ -776,81 +818,67 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	}
 
 	rd->draw_command_begin_label("HDDAGI Screen Probes");
-	RD::ComputeListID compute_list = rd->compute_list_begin();
+	// A list barrier would carry the previous pass's bindings into the next pass.
+	auto dispatch_probes = [&](HDDAGIShader::ScreenProbeMode p_mode, RID p_set, Size2i p_groups, const HDDAGIShader::ScreenProbePushConstant &p_constants, RID p_sky_set = RID()) {
+		RD::ComputeListID list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(list, probe_pipelines[p_mode]);
+		rd->compute_list_bind_uniform_set(list, p_set, 0);
+		if (p_sky_set.is_valid()) {
+			rd->compute_list_bind_uniform_set(list, p_sky_set, 1);
+		}
+		rd->compute_list_set_push_constant(list, &p_constants, sizeof(p_constants));
+		rd->compute_list_dispatch(list, p_groups.x, p_groups.y, 1);
+		rd->compute_list_end();
+	};
+	auto pixel_groups = [](Size2i p_size) -> Size2i {
+		return (p_size + Size2i(7, 7)) / 8;
+	};
 
 	for (uint32_t v = 0; v < view_count; v++) {
 		push_constant.flags = view_flags[v];
 		push_constant.view_index = v;
 
 		RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Surface");
-		rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_SURFACE]);
-		rd->compute_list_bind_uniform_set(compute_list, surface_sets[v], 0);
-		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-		rd->compute_list_dispatch(compute_list, probe_atlas_size.x, probe_atlas_size.y, 1);
-		rd->compute_list_add_barrier(compute_list);
-
+		dispatch_probes(HDDAGIShader::SCREEN_PROBE_MODE_SURFACE, surface_sets[v], probe_atlas_size, push_constant);
 		if (adaptive) {
 			RENDER_TIMESTAMP("HDDAGI Directional Adaptive Probe Mark");
-			rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_ADAPTIVE_MARK]);
-			rd->compute_list_bind_uniform_set(compute_list, adaptive_mark_sets[v], 0);
-			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			rd->compute_list_dispatch(compute_list, probe_atlas_size.x, probe_atlas_size.y, 1);
-			rd->compute_list_add_barrier(compute_list);
+			dispatch_probes(HDDAGIShader::SCREEN_PROBE_MODE_ADAPTIVE_MARK, adaptive_mark_sets[v], probe_atlas_size, push_constant);
 			RENDER_TIMESTAMP("HDDAGI Directional Adaptive Probe Spawn");
-			rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_ADAPTIVE_SPAWN]);
-			rd->compute_list_bind_uniform_set(compute_list, adaptive_spawn_sets[v], 0);
-			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			rd->compute_list_dispatch(compute_list, probe_atlas_size.x, probe_atlas_size.y, 1);
-			rd->compute_list_add_barrier(compute_list);
+			dispatch_probes(HDDAGIShader::SCREEN_PROBE_MODE_ADAPTIVE_SPAWN, adaptive_spawn_sets[v], probe_atlas_size, push_constant);
+		}
+
+		RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Reproject");
+		dispatch_probes(reproject_mode, reproject_sets[v], pixel_groups(physical_probe_size), push_constant);
+		if (guided) {
+			RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Guide");
+			dispatch_probes(HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_GUIDE, guide_sets[v], physical_probe_size, push_constant);
 		}
 
 		RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Trace");
-		rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[directional_trace_mode]);
-
-		rd->compute_list_bind_uniform_set(compute_list, directional_trace_sets[v], 0);
-		rd->compute_list_bind_uniform_set(compute_list, directional_trace_sky_sets[v], 1);
-
-		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-		rd->compute_list_dispatch_threads(compute_list, directional_atlas_size.x, directional_atlas_size.y, 1);
-		rd->compute_list_add_barrier(compute_list);
+		const int tile = combined_trace ? 1 : (guided ? 2 : 4);
+		const Size2i trace_groups = ((physical_probe_size + Size2i(tile - 1, tile - 1)) / tile) * tile;
+		dispatch_probes(directional_trace_mode, directional_trace_sets[v], trace_groups, push_constant, directional_trace_sky_sets[v]);
+		if (!combined_trace) {
+			RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Accumulate");
+			dispatch_probes(accumulate_mode, accumulate_sets[v], physical_probe_size, push_constant);
+		}
 
 		RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Irradiance");
-		rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[directional_irradiance_mode]);
-		rd->compute_list_bind_uniform_set(compute_list, directional_irradiance_sets[v], 0);
-		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-		rd->compute_list_dispatch_threads(compute_list, directional_atlas_size.x, directional_atlas_size.y, 1);
-		rd->compute_list_add_barrier(compute_list);
+		dispatch_probes(directional_irradiance_mode, directional_irradiance_sets[v], physical_probe_size, push_constant);
 
 		RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Resolve");
-		const HDDAGIShader::ScreenProbeMode active_resolve_mode = svgf_active ? svgf_resolve_mode : resolve_mode;
-		rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[active_resolve_mode]);
-
-		rd->compute_list_bind_uniform_set(compute_list, svgf_active ? svgf_resolve_sets[v] : resolve_sets[v], 0);
-
 		HDDAGIShader::ScreenProbePushConstant resolve_push_constant = push_constant;
-
 		resolve_push_constant.history_depth_tolerance = 0.02f;
 		resolve_push_constant.spatial_depth_tolerance_scale = 0.02f;
 		resolve_push_constant.history_normal_threshold = 0.35f;
-
-		rd->compute_list_set_push_constant(compute_list, &resolve_push_constant, sizeof(resolve_push_constant));
-		rd->compute_list_dispatch_threads(compute_list, resolve_size.x, resolve_size.y, 1);
-		rd->compute_list_add_barrier(compute_list);
+		dispatch_probes(svgf_active ? svgf_resolve_mode : resolve_mode, svgf_active ? svgf_resolve_sets[v] : resolve_sets[v], pixel_groups(resolve_size), resolve_push_constant);
 
 		if (!svgf_active) {
 			RENDER_TIMESTAMP("HDDAGI Screen Probe Apply");
-
-			rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[raw_apply_mode]);
-			rd->compute_list_bind_uniform_set(compute_list, apply_sets[v], 0);
-			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			rd->compute_list_dispatch_threads(compute_list, resolve_size.x, resolve_size.y, 1);
-			if (RSG::utilities->capturing_timestamps) {
-				rd->compute_list_add_barrier(compute_list);
-				RENDER_TIMESTAMP("HDDAGI Screen Probe Apply End");
-			}
+			dispatch_probes(raw_apply_mode, apply_sets[v], pixel_groups(internal_size), push_constant);
+			RENDER_TIMESTAMP("HDDAGI Screen Probe Apply End");
 		}
 	}
-	rd->compute_list_end();
 	if (svgf_active) {
 		bool svgf_succeeded[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 		bool svgf_failed = false;
@@ -884,22 +912,13 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			rbgi->screen_probe_svgf.clear();
 		}
 
-		compute_list = rd->compute_list_begin();
 		for (uint32_t v = 0; v < view_count; v++) {
+			push_constant.flags = view_flags[v];
 			push_constant.view_index = v;
-			const HDDAGIShader::ScreenProbeMode apply_mode = svgf_succeeded[v] ? svgf_apply_mode : raw_apply_mode;
 			RENDER_TIMESTAMP("HDDAGI Screen Probe Apply");
-
-			rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[apply_mode]);
-			rd->compute_list_bind_uniform_set(compute_list, svgf_succeeded[v] ? svgf_apply_sets[v] : apply_sets[v], 0);
-			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			rd->compute_list_dispatch_threads(compute_list, resolve_size.x, resolve_size.y, 1);
-			if (RSG::utilities->capturing_timestamps) {
-				rd->compute_list_add_barrier(compute_list);
-				RENDER_TIMESTAMP("HDDAGI Screen Probe Apply End");
-			}
+			dispatch_probes(svgf_succeeded[v] ? svgf_apply_mode : raw_apply_mode, svgf_succeeded[v] ? svgf_apply_sets[v] : apply_sets[v], pixel_groups(internal_size), push_constant);
+			RENDER_TIMESTAMP("HDDAGI Screen Probe Apply End");
 		}
-		rd->compute_list_end();
 	}
 
 	rd->draw_command_end_label();
@@ -908,7 +927,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	if (specular_reflections) {
 		rd->draw_command_begin_label("HDDAGI GGX Reflections");
 		RENDER_TIMESTAMP("HDDAGI GGX Trace");
-		compute_list = rd->compute_list_begin();
+		RD::ComputeListID compute_list = rd->compute_list_begin();
 		for (uint32_t v = 0; v < view_count; v++) {
 			specular_push_constant.base.view_index = v;
 			specular_push_constant.base.flags = specular_flags[v];
