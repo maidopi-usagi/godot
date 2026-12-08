@@ -126,14 +126,14 @@ void GI::disable_hddagi_screen_probes(Ref<RenderSceneBuffersRD> p_render_buffers
 	hddagi->screen_probe_history_initialized = false;
 }
 
-void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const RID *p_normal_roughness_slices, const RID *p_hiz_slices, const RID *p_previous_screen_color_slices, const RID *p_previous_screen_depth_slices, bool p_previous_screen_color_valid, Size2i p_hiz_size, uint32_t p_hiz_mip_count, bool p_detail_trace, float p_exposure_normalization, float p_ibl_exposure_normalization, float p_normal_bias) {
+void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const RID *p_normal_roughness_slices, const RID *p_receiver_flags_slices, const RID *p_hiz_slices, const RID *p_previous_screen_color_slices, const RID *p_previous_screen_depth_slices, bool p_previous_screen_color_valid, Size2i p_hiz_size, uint32_t p_hiz_mip_count, bool p_detail_trace, float p_exposure_normalization, float p_ibl_exposure_normalization, float p_normal_bias) {
 	const Ref<RenderSceneBuffersRD> &render_buffers = p_render_data->render_buffers;
 	const RenderSceneDataRD *camera = p_render_data->scene_data;
 	const uint32_t view_count = camera->view_count;
 	const Size2i internal_size = render_buffers->get_internal_size();
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	if (view_count == 0 || view_count > RendererSceneRender::MAX_RENDER_VIEWS || internal_size.x <= 0 || internal_size.y <= 0 || p_normal_roughness_slices == nullptr) {
+	if (view_count == 0 || view_count > RendererSceneRender::MAX_RENDER_VIEWS || internal_size.x <= 0 || internal_size.y <= 0 || p_normal_roughness_slices == nullptr || p_receiver_flags_slices == nullptr) {
 		disable_hddagi_screen_probes(render_buffers);
 		ERR_FAIL_MSG("HDDAGI screen probes require valid render data for one or two views.");
 	}
@@ -574,6 +574,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	for (uint32_t v = 0; v < view_count; v++) {
 		const RID depth = render_buffers->get_depth_texture(v);
 		const RID normal_roughness = p_normal_roughness_slices[v];
+		const RID receiver_flags = p_receiver_flags_slices[v];
 		const bool motion_valid = view_velocity[v].is_valid();
 		const RID velocity = motion_valid ? view_velocity[v] : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 		view_flags[v] = push_constant.flags | (motion_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_DIRECTIONAL_MOTION_VALID) : 0u);
@@ -584,17 +585,19 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		resolved_radiance[v] = render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_RESOLVED_RADIANCE, v, 0);
 		const RID base_ambient = render_buffers->get_texture_slice_view(RB_SCOPE_GI, RB_TEX_AMBIENT_U32, v, 0, 1, 1, packed_ambient_view);
 		const RID ambient_output = render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_AMBIENT_U32, v, 0);
-		if (!depth.is_valid() || !normal_roughness.is_valid() || !surface.is_valid() || !previous_surface.is_valid() || !resolved_radiance[v].is_valid() || !base_ambient.is_valid() || !ambient_output.is_valid()) {
+		if (!depth.is_valid() || !normal_roughness.is_valid() || !receiver_flags.is_valid() || !surface.is_valid() || !previous_surface.is_valid() || !resolved_radiance[v].is_valid() || !base_ambient.is_valid() || !ambient_output.is_valid()) {
 			disable_hddagi_screen_probes(render_buffers);
 			return;
 		}
 
+		const RD::Uniform receiver_flags_uniform(RD::UNIFORM_TYPE_TEXTURE, 31, receiver_flags);
 		surface_sets[v] = uniform_set_cache->get_cache(
 				probe_shaders[HDDAGIShader::SCREEN_PROBE_MODE_SURFACE], 0,
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, depth),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, normal_roughness),
 				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 2, nearest_sampler),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, surface));
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, surface),
+				receiver_flags_uniform);
 
 		const uint32_t current_directional_layer = v * 2u + current_history_slot;
 		const uint32_t previous_directional_layer = v * 2u + previous_history_slot;
@@ -629,6 +632,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, mark),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, counter),
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, rbgi->screen_probe_scene_data_ubo),
+				receiver_flags_uniform,
 			};
 			adaptive_mark_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[HDDAGIShader::SCREEN_PROBE_MODE_ADAPTIVE_MARK], 0, placement_uniforms);
 			placement_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, adaptive_tiles));
@@ -722,6 +726,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, linear_sampler),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, resolved_radiance[v]),
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, rbgi->screen_probe_scene_data_ubo),
+			receiver_flags_uniform,
 		};
 
 		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, base_ambient));
@@ -751,6 +756,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, normal_roughness),
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 6, rbgi->screen_probe_scene_data_ubo),
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 7, linear_sampler),
+			receiver_flags_uniform,
 		};
 		apply_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[raw_apply_mode], 0, apply_uniforms);
 		if (svgf_active) {
@@ -787,7 +793,8 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, specular_normal_roughness[v]),
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, specular_view_z[v]),
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, previous_color),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, previous_depth));
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, previous_depth),
+					receiver_flags_uniform);
 			specular_trace_sky_sets[v] = uniform_set_cache->get_cache(
 					probe_shaders[specular_trace_mode], 1,
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, sky_texture),

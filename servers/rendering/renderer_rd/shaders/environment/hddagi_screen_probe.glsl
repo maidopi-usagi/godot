@@ -5,6 +5,7 @@
 #VERSION_DEFINES
 
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
 
 #if defined(MODE_DIRECTIONAL_GUIDE) || defined(MODE_DIRECTIONAL_REPROJECT) || defined(MODE_DIRECTIONAL_ACCUMULATE) || defined(MODE_DIRECTIONAL_TRACE)
 #define MODE_DIRECTIONAL
@@ -122,6 +123,15 @@ struct ScreenProbeSceneData {
 	vec4 receiver_camera_offset; // Camera relative to the receiver history origin; w resets the history.
 	vec4 short_range_ao; // Radius, intensity and temporal sampling flag.
 };
+
+#if defined(MODE_SURFACE) || defined(MODE_RESOLVE) || defined(MODE_ADAPTIVE_PLACEMENT) || defined(MODE_APPLY) || defined(MODE_SPECULAR_TRACE)
+#include "../voxel_gi_buffer_inc.glsl"
+layout(set = 0, binding = 31) uniform utexture2D receiver_flags_buffer;
+
+bool screen_probe_dynamic_receiver(ivec2 pixel, float packed_roughness) {
+	return packed_roughness > 0.5 || (texelFetch(receiver_flags_buffer, pixel, 0).r & GI_RECEIVER_FLAG_DYNAMIC) != 0u;
+}
+#endif
 
 #ifdef MODE_SPECULAR_APPLY
 
@@ -589,7 +599,7 @@ bool load_surface(ivec2 screen_position, out float r_depth, out vec3 r_normal, o
 		return false;
 	}
 	vec4 normal_roughness = texelFetch(sampler2D(normal_roughness_buffer, surface_sampler), screen_position, 0);
-	r_dynamic = normal_roughness.a > 0.5;
+	r_dynamic = screen_probe_dynamic_receiver(screen_position, normal_roughness.a);
 	return decode_normal(normal_roughness.xyz, r_normal);
 }
 #endif
@@ -2137,6 +2147,7 @@ vec3 screen_probe_reconstruct(ivec2 pixel) {
 	vec4 surface = texelFetch(sampler2D(ao_normal_roughness, nearest_sampler), pixel, 0);
 	vec3 normal;
 	if (depth > 0.0 && decode_normal(surface.xyz, normal)) {
+		bool dynamic_surface = screen_probe_dynamic_receiver(pixel, surface.a);
 		mat4 inv_proj = scene_data.inv_projection[params.view_index];
 		vec4 h = inv_proj * vec4(uv * 2.0 - 1.0, depth, 1.0);
 		vec3 position = h.xyz / h.w;
@@ -2160,7 +2171,7 @@ vec3 screen_probe_reconstruct(ivec2 pixel) {
 			float normal_agreement = dot(normal, tap_normal);
 			float weight = (1.0 - smoothstep(1.0, 2.0, plane_distance)) * smoothstep(0.4, 0.95, normal_agreement);
 			vec2 axis_weight = mix(1.0 - fraction, fraction, vec2(corner));
-			bool compatible = tap_depth > 0.0 && (surface.a > 0.5) == (tap_surface.a > 0.5);
+			bool compatible = tap_depth > 0.0 && weight > 0.0 && dynamic_surface == screen_probe_dynamic_receiver(coord, tap_surface.a);
 			// Keep coplanar support on the next row or column if both in-line taps miss a thin surface.
 			weight = compatible ? weight * max(axis_weight.x * axis_weight.y, 1e-4) : 0.0;
 			sum += vec4(texelFetch(sampler2D(resolved_radiance_input, nearest_sampler), tap, 0).rgb, 1.0) * weight;

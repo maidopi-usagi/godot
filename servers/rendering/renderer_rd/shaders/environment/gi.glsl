@@ -10,6 +10,7 @@
 
 #include "hddagi_radiance_inc.glsl"
 #include "hddagi_voxel_metadata_inc.glsl"
+#include "../voxel_gi_buffer_inc.glsl"
 
 #define square(m) ((m) * (m))
 
@@ -829,6 +830,7 @@ void process_gi(ivec2 pos, vec3 view_vertex, vec3 view_normal, float roughness, 
 #else
 		uvec2 voxel_gi_tex = texelFetch(usampler2D(voxel_gi_buffer, linear_sampler), pos, 0).rg;
 #endif
+		voxel_gi_tex.x &= VOXEL_GI_FIRST_INDEX_MASK;
 		roughness *= roughness;
 		mat3 normal_mat = create_basis_from_normal(normal);
 

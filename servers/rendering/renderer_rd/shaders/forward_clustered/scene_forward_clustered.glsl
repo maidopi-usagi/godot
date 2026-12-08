@@ -1021,6 +1021,7 @@ layout(location = 4) out float depth_output_buffer;
 layout(location = 0) out vec4 normal_roughness_output_buffer;
 
 #ifdef MODE_RENDER_VOXEL_GI
+#include "../voxel_gi_buffer_inc.glsl"
 layout(location = 1) out uvec2 voxel_gi_buffer;
 #endif
 
@@ -3065,11 +3066,14 @@ void fragment_shader(in SceneData scene_data) {
 	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_VOXEL_GI)) { // process voxel_gi_instances
 		uint index1 = instances.data[instance_index].gi_offset & 0xFFFF;
 		uint index2 = instances.data[instance_index].gi_offset >> 16;
-		voxel_gi_buffer.x = index1 & 0xFFu;
+		voxel_gi_buffer.x = index1 & VOXEL_GI_FIRST_INDEX_MASK;
 		voxel_gi_buffer.y = index2 & 0xFFu;
 	} else {
-		voxel_gi_buffer.x = 0xFF;
+		voxel_gi_buffer.x = VOXEL_GI_FIRST_INDEX_MASK;
 		voxel_gi_buffer.y = 0xFF;
+	}
+	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_DYNAMIC_GI_RECEIVER)) {
+		voxel_gi_buffer.x |= GI_RECEIVER_FLAG_DYNAMIC;
 	}
 #endif
 

@@ -45,8 +45,7 @@ const float SPECULAR_INVALID_VIEW_Z = 65505.0;
 
 bool specular_load_surface(ivec2 screen_position, bool reflective_only, out float r_depth, out vec3 r_normal, out float r_roughness, out bool r_dynamic) {
 	vec4 normal_roughness = texelFetch(sampler2D(detail_normal_roughness_buffer, linear_sampler), screen_position, 0);
-	r_dynamic = normal_roughness.w > 0.5;
-	float encoded_roughness = r_dynamic ? 1.0 - normal_roughness.w : normal_roughness.w;
+	float encoded_roughness = normal_roughness.w > 0.5 ? 1.0 - normal_roughness.w : normal_roughness.w;
 	r_roughness = encoded_roughness * (255.0 / 127.0);
 	if (reflective_only && r_roughness >= params.specular_tuning.y) {
 		return false;
@@ -55,6 +54,7 @@ bool specular_load_surface(ivec2 screen_position, bool reflective_only, out floa
 	if (r_depth <= 0.0) {
 		return false;
 	}
+	r_dynamic = screen_probe_dynamic_receiver(screen_position, normal_roughness.w);
 	return decode_normal(normal_roughness.xyz, r_normal);
 }
 

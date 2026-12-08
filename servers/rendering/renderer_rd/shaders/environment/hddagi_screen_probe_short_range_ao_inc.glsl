@@ -98,7 +98,7 @@ float screen_probe_short_range_visibility(ivec2 pixel) {
 
 	uvec2 sample_pixel = uvec2(pixel);
 	uint stratum = (sample_pixel.x & 1u) + 2u * (sample_pixel.y & 1u);
-	bool dynamic_surface = surface.a > 0.5;
+	bool dynamic_surface = screen_probe_dynamic_receiver(pixel, surface.a);
 	vec2 phase;
 	if (dynamic_surface) {
 		// Two stable, perpendicular slices keep near-field occlusion from strobing on animated surfaces.
