@@ -14,7 +14,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #endif
 
 layout(push_constant, std430) uniform Params {
-	uvec4 control; // Flags, diffuse stride, history-fix frame count or last filter step, projection flags.
+	uvec4 control; // Flags, signal stride, history-fix frame count or last filter step, projection flags.
 	vec4 tuning; // Denoising range, temporal normal threshold, temporal relative depth, luminance phi.
 	vec4 atrous; // Normal power, plane-distance threshold, variance epsilon, maximum history length.
 }
@@ -213,11 +213,7 @@ bool svgf_history_tap_valid(ivec2 tap_pos, ivec2 size, bool current_dynamic, vec
 	if (current_dynamic) {
 		return true;
 	}
-#ifdef SVGF_SPECULAR
-	vec2 tap_uv = (vec2(tap_pos) + 0.5) / vec2(size);
-#else
 	vec2 tap_uv = (vec2(tap_pos * int(params.control.y)) + 0.5) / frame_data.screen_size.xy;
-#endif
 	vec3 previous_position;
 	if (!svgf_reconstruct_view(frame_data.previous_inv_projection, tap_uv, previous_view_z, (params.control.w & 2u) != 0u, previous_position)) {
 		return false;

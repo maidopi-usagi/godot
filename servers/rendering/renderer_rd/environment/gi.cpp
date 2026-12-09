@@ -3438,7 +3438,10 @@ void GI::init(SkyRD *p_sky) {
 		screen_probe_modes.push_back("\n#define MODE_APPLY\n#define MODE_SHORT_RANGE_AO\n");
 		screen_probe_modes.push_back("\n#define MODE_APPLY\n#define MODE_SVGF_APPLY\n#define MODE_SHORT_RANGE_AO\n");
 		screen_probe_modes.push_back("\n#define MODE_SPECULAR_TRACE\n");
+		screen_probe_modes.push_back("\n#define MODE_SPECULAR_TRACE\n#define MODE_SPECULAR_EMITTERS\n");
 		screen_probe_modes.push_back("\n#define MODE_SPECULAR_APPLY\n");
+		screen_probe_modes.push_back("\n#define MODE_SPECULAR_APPLY\n#define MODE_SPECULAR_UPSCALE\n");
+		screen_probe_modes.push_back("\n#define MODE_SPECULAR_TRACE\n#define MODE_SPECULAR_RETRACE\n");
 		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_ADAPTIVE_MARK\n");
 		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_ADAPTIVE_SPAWN\n");
 		screen_probe_modes.push_back("\n#define MODE_RESOLVE\n#define MODE_ADAPTIVE\n");
@@ -3446,6 +3449,9 @@ void GI::init(SkyRD *p_sky) {
 		DEV_ASSERT(screen_probe_modes.size() == HDDAGIShader::SCREEN_PROBE_MODE_MAX);
 
 		String screen_probe_defines;
+		if (RD::get_singleton()->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_INVOCATIONS) >= 256) {
+			screen_probe_defines += "\n#define SCREEN_PROBE_WIDE_UPSCALE\n";
+		}
 		if (p_sky->sky_use_octmap_array) {
 			screen_probe_defines += "\n#define USE_RADIANCE_OCTMAP_ARRAY\n";
 		}
@@ -3458,6 +3464,7 @@ void GI::init(SkyRD *p_sky) {
 				HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_SVGF_ADAPTIVE,
 				HDDAGIShader::SCREEN_PROBE_MODE_APPLY_SVGF,
 				HDDAGIShader::SCREEN_PROBE_MODE_APPLY_SVGF_AO,
+				HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_TRACE_EMITTERS,
 			};
 			for (HDDAGIShader::ScreenProbeMode mode : svgf_modes) {
 				hddagi_shader.screen_probe.set_variant_enabled(mode, false);
@@ -3828,7 +3835,7 @@ void GI::RenderBuffersGI::free_data() {
 	}
 }
 
-void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddagi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices, uint32_t p_view_count, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_cam_transform, const PagedArray<RID> &p_voxel_gi_instances) {
+void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddagi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices, uint32_t p_view_count, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_cam_transform, const PagedArray<RID> &p_voxel_gi_instances, bool p_screen_probe_reflections) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	ERR_FAIL_NULL(texture_storage);
@@ -3991,7 +3998,7 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 		} else {
 			mode = hddagi->using_ambient_filter ? MODE_HDDAGI_BLEND_AMBIENT : MODE_HDDAGI;
 		}
-		push_constant.world_gi_flags = CLAMP(int(GLOBAL_GET("rendering/global_illumination/hddagi/reflection_quality")), 0, 2);
+		push_constant.world_gi_flags = p_screen_probe_reflections && !use_voxel_gi_instances ? 2 : CLAMP(int(GLOBAL_GET("rendering/global_illumination/hddagi/reflection_quality")), 0, 2);
 		if (push_constant.world_gi_flags == 0 && !use_voxel_gi_instances && !has_vrs_texture && bool(GLOBAL_GET("rendering/global_illumination/hddagi/reflection_half_resolution"))) {
 			pipeline_specialization |= SHADER_SPECIALIZATION_HALF_REFLECTIONS;
 		}

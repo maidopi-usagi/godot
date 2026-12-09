@@ -44,11 +44,7 @@ using namespace RendererRD;
 static constexpr uint32_t SCREEN_PROBE_HISTORY_SEQUENCE_MASK = 0x00ffffffu;
 static constexpr uint32_t SCREEN_PROBE_CONFIG_SEED = 0x44475203u;
 static constexpr int SCREEN_PROBE_DIRECTIONAL_SIZE = 8;
-
-static constexpr float SCREEN_PROBE_SPECULAR_FULL_AUTHORITY_ROUGHNESS = 0.30f;
-static constexpr float SCREEN_PROBE_SPECULAR_FALLBACK_ROUGHNESS = 0.40f;
-static constexpr float SCREEN_PROBE_SPECULAR_RADIANCE_MAX = 40.0f;
-static constexpr float SCREEN_PROBE_SPECULAR_MIN_GGX_ALPHA = 0.001f;
+static constexpr int SCREEN_PROBE_EMITTER_TILE_SIZE = 16;
 
 namespace {
 
@@ -91,15 +87,6 @@ bool create_screen_probe_textures(const Ref<RenderSceneBuffersRD> &p_buffers, co
 void clear_screen_probe_svgf(const Ref<RenderSceneBuffersRD> &p_render_buffers, GI::RenderBuffersGI *p_gi) {
 	p_gi->screen_probe_svgf.clear();
 	p_render_buffers->clear_context(RB_SCOPE_HDDAGI_SCREEN_PROBE_DENOISER);
-}
-
-RID get_specular_apply_set(RID p_shader, RID p_signal, RID p_sampler, RID p_reflection, RID p_normal_roughness, RID p_blend) {
-	return UniformSetCacheRD::get_singleton()->get_cache(p_shader, 0,
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, p_signal),
-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, p_sampler),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p_reflection),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, p_normal_roughness),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_blend));
 }
 
 } // namespace
@@ -426,29 +413,54 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			WARN_PRINT_ONCE("HDDAGI screen-probe SVGF textures could not be allocated; using the unfiltered signal.");
 		}
 	}
+	const bool specular_half_size = quality != HDDAGI_QUALITY_HIGH;
+	const Size2i specular_size = specular_half_size ? (internal_size + Size2i(1, 1)) / 2 : internal_size;
+	const uint32_t retrace_shift = quality == HDDAGI_QUALITY_BALANCED ? 2u : 3u;
+	const Size2i retrace_tiles = (internal_size + Size2i(15, 15)) / 16;
+	const Size2i retrace_size(retrace_tiles.x * 16, retrace_tiles.y * (16 >> retrace_shift));
+	const Size2i retrace_queue_size = retrace_size + Size2i(0, 1); // First row holds the append counter.
+	const auto specular_apply_mode = specular_half_size ? HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_UPSCALE : HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_APPLY;
 	bool specular_reflections = GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_specular_reflections") &&
 			probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_TRACE].is_valid() &&
-			probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_APPLY].is_valid() &&
+			probe_pipelines[specular_apply_mode].is_valid() &&
+			(!specular_half_size || probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_RETRACE].is_valid()) &&
 			render_buffers->has_texture(RB_SCOPE_GI, RB_TEX_REFLECTION_U32) &&
 			render_buffers->has_texture(RB_SCOPE_GI, RB_TEX_AMBIENT_REFLECTION_BLEND);
 	bool specular_resources_recreated = false;
 	if (specular_reflections) {
 		const ScreenProbeTexture textures[] = {
-			{ RB_TEX_HDDAGI_SPECULAR_RAW, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, internal_size, view_count },
-			{ RB_TEX_HDDAGI_SPECULAR_NORMAL_ROUGHNESS, RD::DATA_FORMAT_R8G8B8A8_UNORM, internal_size, view_count },
-			{ RB_TEX_HDDAGI_SPECULAR_VIEW_Z, RD::DATA_FORMAT_R32_SFLOAT, internal_size, history_layers },
-			{ RB_TEX_HDDAGI_SPECULAR_DENOISED, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, internal_size, view_count },
+			{ RB_TEX_HDDAGI_SPECULAR_RAW, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, specular_size, view_count },
+			{ RB_TEX_HDDAGI_SPECULAR_NORMAL_ROUGHNESS, RD::DATA_FORMAT_R8G8B8A8_UNORM, specular_size, view_count },
+			{ RB_TEX_HDDAGI_SPECULAR_VIEW_Z, RD::DATA_FORMAT_R32_SFLOAT, specular_size, history_layers },
+			{ RB_TEX_HDDAGI_SPECULAR_DENOISED, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, specular_size, view_count },
 		};
-		specular_resources_recreated = !screen_probe_textures_match(render_buffers, RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, textures);
+		const ScreenProbeTexture retrace_textures[] = {
+			{ RB_TEX_HDDAGI_SPECULAR_RETRACE, RD::DATA_FORMAT_R32_UINT, retrace_queue_size, view_count },
+		};
+		specular_resources_recreated = !screen_probe_textures_match(render_buffers, RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, textures) ||
+				(specular_half_size && !screen_probe_textures_match(render_buffers, RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, retrace_textures));
 		if (specular_resources_recreated) {
 			render_buffers->clear_context(RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS);
 			specular_reflections = create_screen_probe_textures(render_buffers, RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, textures);
 		}
 	}
+	RID retrace_queue;
+	if (specular_reflections && specular_half_size) {
+		const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_STORAGE_ATOMIC_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		retrace_queue = render_buffers->create_texture(RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, RB_TEX_HDDAGI_SPECULAR_RETRACE, RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, retrace_queue_size, view_count);
+		specular_reflections = retrace_queue.is_valid();
+	}
 	if (!specular_reflections && render_buffers->has_texture(RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, RB_TEX_HDDAGI_SPECULAR_RAW)) {
 		render_buffers->clear_context(RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS);
 	}
 	bool specular_svgf_active = specular_reflections && all_views_have_velocity && hddagi_shader.screen_probe.is_variant_enabled(svgf_resolve_mode);
+	RID specular_emitters;
+	if (specular_svgf_active && quality != HDDAGI_QUALITY_PERFORMANCE && probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_TRACE_EMITTERS].is_valid()) {
+		const Size2i emitter_size(Math::division_round_up(internal_size.x, SCREEN_PROBE_EMITTER_TILE_SIZE), Math::division_round_up(internal_size.y, SCREEN_PROBE_EMITTER_TILE_SIZE));
+		const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_STORAGE_ATOMIC_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		specular_emitters = render_buffers->create_texture(RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, RB_TEX_HDDAGI_SPECULAR_EMITTERS, RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, emitter_size, history_layers);
+	}
+	const auto specular_trace_mode = specular_emitters.is_valid() ? HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_TRACE_EMITTERS : HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_TRACE;
 	if (specular_resources_recreated) {
 		rbgi->screen_probe_specular_svgf.clear();
 	}
@@ -459,7 +471,10 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	const HDDAGIShader::ScreenProbeMode raw_apply_mode = short_range_ao ? HDDAGIShader::SCREEN_PROBE_MODE_APPLY_AO : HDDAGIShader::SCREEN_PROBE_MODE_APPLY;
 	const bool history_valid = history_configuration_valid && camera_history_valid;
 	const bool svgf_history_valid = svgf_active && history_valid && !svgf_resources_recreated;
-	const bool specular_history_valid = history_valid && !specular_resources_recreated;
+	const bool specular_history_valid = history_valid && !specular_resources_recreated &&
+			Math::abs(hddagi->energy - hddagi->screen_probe_previous_energy) <= 0.25f * MAX(hddagi->energy, hddagi->screen_probe_previous_energy);
+	const bool emitter_history_valid = specular_history_valid && hddagi->screen_probe_emitters_written && specular_emitters.is_valid();
+	const bool specular_checkerboard = quality == HDDAGI_QUALITY_HIGH;
 	const bool specular_screen_radiance_valid = hiz_available && p_previous_screen_color_valid && camera_history_valid && p_previous_screen_color_slices && p_previous_screen_depth_slices;
 	const uint32_t current_history_slot = history_valid ? (hddagi->screen_probe_history_slot ^ 1u) : 0u;
 	const uint32_t previous_history_slot = current_history_slot ^ 1u;
@@ -536,11 +551,8 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		specular_push_constant.rigid_bounds[3] = hddagi->rigid_bounds.size.length_squared() * 0.25f;
 	}
 	specular_push_constant.base = push_constant;
+	specular_push_constant.base.specular_retrace_shift = retrace_shift;
 	specular_push_constant.base.detail_trace_mip_count = hiz_available ? MIN(p_hiz_mip_count, 16u) : 0u;
-	specular_push_constant.tuning[0] = SCREEN_PROBE_SPECULAR_FULL_AUTHORITY_ROUGHNESS;
-	specular_push_constant.tuning[1] = SCREEN_PROBE_SPECULAR_FALLBACK_ROUGHNESS;
-	specular_push_constant.tuning[2] = SCREEN_PROBE_SPECULAR_RADIANCE_MAX;
-	specular_push_constant.tuning[3] = SCREEN_PROBE_SPECULAR_MIN_GGX_ALPHA;
 	specular_push_constant.eye_offset_exposure[3] = p_exposure_normalization / MAX(hddagi->screen_probe_previous_exposure_normalization, 0.001f);
 
 	RID surface_sets[RendererSceneRender::MAX_RENDER_VIEWS];
@@ -557,6 +569,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	RID apply_sets[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID svgf_apply_sets[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID specular_trace_sets[RendererSceneRender::MAX_RENDER_VIEWS];
+	RID specular_retrace_sets[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID specular_trace_sky_sets[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID specular_apply_sets[RendererSceneRender::MAX_RENDER_VIEWS];
 	RID specular_denoised_apply_sets[RendererSceneRender::MAX_RENDER_VIEWS];
@@ -770,44 +783,75 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			specular_view_z[v] = render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, RB_TEX_HDDAGI_SPECULAR_VIEW_Z, surface_layer, 0);
 			specular_denoised[v] = render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, RB_TEX_HDDAGI_SPECULAR_DENOISED, v, 0);
 			specular_flags[v] = detail_trace_quality_flags |
+					(emitter_history_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_EMITTER_HISTORY_VALID) : 0u) |
+					(specular_checkerboard ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_SPECULAR_CHECKERBOARD) : 0u) |
 					(hiz_available ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_DETAIL_TRACE) : 0u) |
 					(motion_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_DIRECTIONAL_MOTION_VALID) : 0u) |
 					(specular_screen_radiance_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_SPECULAR_SCREEN_RADIANCE_VALID) : 0u);
 			const RID previous_color = specular_screen_radiance_valid ? p_previous_screen_color_slices[v] : detail_hiz_fallback;
 			const RID previous_depth = specular_screen_radiance_valid ? p_previous_screen_depth_slices[v] : detail_hiz_fallback;
-			const HDDAGIShader::ScreenProbeMode specular_trace_mode = HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_TRACE;
-			specular_trace_sets[v] = uniform_set_cache->get_cache(
-					probe_shaders[specular_trace_mode], 0,
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, specular_raw[v]),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, hddagi->voxel_bits_tex),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, hddagi->voxel_region_tex),
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, hddagi->voxel_data),
-					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 5, linear_mipmap_sampler),
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, hddagi->voxel_page_table),
-					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, hddagi_ubo),
-					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, rbgi->screen_probe_scene_data_ubo),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, hiz_available ? p_hiz_slices[v] : detail_hiz_fallback),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, normal_roughness),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, depth),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, velocity),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, specular_normal_roughness[v]),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, specular_view_z[v]),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, previous_color),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, previous_depth),
-					receiver_flags_uniform);
+			LocalVector<RD::Uniform> specular_uniforms = {
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, hddagi->voxel_bits_tex),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, hddagi->voxel_region_tex),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, hddagi->voxel_data),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 5, linear_mipmap_sampler),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, hddagi->voxel_page_table),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, hddagi_ubo),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, rbgi->screen_probe_scene_data_ubo),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, hiz_available ? p_hiz_slices[v] : detail_hiz_fallback),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, normal_roughness),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, depth),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, velocity),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, previous_color),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, previous_depth),
+				receiver_flags_uniform,
+			};
+			const RID reflection = render_buffers->get_texture_slice(RB_SCOPE_GI, RB_TEX_REFLECTION_U32, v, 0);
+			const RID blend = render_buffers->get_texture_slice(RB_SCOPE_GI, RB_TEX_AMBIENT_REFLECTION_BLEND, v, 0);
+			RID retrace_slice;
+			if (specular_half_size) {
+				retrace_slice = render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, RB_TEX_HDDAGI_SPECULAR_RETRACE, v, 0);
+				LocalVector<RD::Uniform> retrace_uniforms(specular_uniforms);
+				retrace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, reflection));
+				retrace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, blend));
+				retrace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, retrace_slice));
+				specular_retrace_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_RETRACE], 0, retrace_uniforms);
+			}
+			specular_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, specular_raw[v]));
+			specular_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, specular_normal_roughness[v]));
+			specular_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, specular_view_z[v]));
+			if (specular_emitters.is_valid()) {
+				specular_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, RB_TEX_HDDAGI_SPECULAR_EMITTERS, previous_directional_layer, 0)));
+				specular_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS, RB_TEX_HDDAGI_SPECULAR_EMITTERS, current_directional_layer, 0)));
+			}
+			specular_trace_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[specular_trace_mode], 0, specular_uniforms);
 			specular_trace_sky_sets[v] = uniform_set_cache->get_cache(
 					probe_shaders[specular_trace_mode], 1,
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, sky_texture),
 					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, linear_mipmap_sampler));
-			const RID apply_shader = probe_shaders[HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_APPLY];
-			const RID reflection = render_buffers->get_texture_slice(RB_SCOPE_GI, RB_TEX_REFLECTION_U32, v, 0);
-			const RID blend = render_buffers->get_texture_slice(RB_SCOPE_GI, RB_TEX_AMBIENT_REFLECTION_BLEND, v, 0);
-			specular_apply_sets[v] = get_specular_apply_set(apply_shader, specular_raw[v], nearest_sampler, reflection, specular_normal_roughness[v], blend);
+			LocalVector<RD::Uniform> specular_apply_uniforms = {
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, specular_raw[v]),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, nearest_sampler),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, reflection),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, specular_normal_roughness[v]),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, blend),
+			};
+			if (specular_half_size) {
+				specular_apply_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, specular_view_z[v]));
+				specular_apply_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, normal_roughness));
+				specular_apply_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, depth));
+				specular_apply_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, retrace_slice));
+				specular_apply_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, rbgi->screen_probe_scene_data_ubo));
+				specular_apply_uniforms.push_back(receiver_flags_uniform);
+			}
+			specular_apply_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[specular_apply_mode], 0, specular_apply_uniforms);
 			if (specular_svgf_active) {
-				specular_denoised_apply_sets[v] = get_specular_apply_set(apply_shader, specular_denoised[v], nearest_sampler, reflection, specular_normal_roughness[v], blend);
+				specular_apply_uniforms[0] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, specular_denoised[v]);
+				specular_denoised_apply_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[specular_apply_mode], 0, specular_apply_uniforms);
 				specular_svgf_active = rd->uniform_set_is_valid(specular_denoised_apply_sets[v]);
 			}
 			specular_reflections = rd->uniform_set_is_valid(specular_trace_sets[v]) &&
+					(!specular_half_size || rd->uniform_set_is_valid(specular_retrace_sets[v])) &&
 					rd->uniform_set_is_valid(specular_trace_sky_sets[v]) && rd->uniform_set_is_valid(specular_apply_sets[v]);
 		}
 
@@ -916,7 +960,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			svgf_frame.taa_jitter = camera->taa_jitter;
 			svgf_frame.previous_taa_jitter = svgf_history_valid ? hddagi->screen_probe_previous_taa_jitter : camera->taa_jitter;
 			svgf_frame.size = resolve_size;
-			svgf_frame.diffuse_shift = diffuse_shift;
+			svgf_frame.resolution_shift = diffuse_shift;
 			svgf_frame.history_valid = svgf_history_valid;
 			svgf_frame.interleaved = interleaved;
 
@@ -953,20 +997,28 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	if (specular_reflections) {
 		rd->draw_command_begin_label("HDDAGI GGX Reflections");
 		RENDER_TIMESTAMP("HDDAGI GGX Trace");
-		RD::ComputeListID compute_list = rd->compute_list_begin();
-		for (uint32_t v = 0; v < view_count; v++) {
-			specular_push_constant.base.view_index = v;
-			specular_push_constant.base.flags = specular_flags[v];
-			specular_push_constant.eye_offset_exposure[0] = camera->view_eye_offset[v].x;
-			specular_push_constant.eye_offset_exposure[1] = camera->view_eye_offset[v].y;
-			specular_push_constant.eye_offset_exposure[2] = camera->view_eye_offset[v].z;
-			rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_TRACE]);
-			rd->compute_list_bind_uniform_set(compute_list, specular_trace_sets[v], 0);
-			rd->compute_list_bind_uniform_set(compute_list, specular_trace_sky_sets[v], 1);
-			rd->compute_list_set_push_constant(compute_list, &specular_push_constant, sizeof(specular_push_constant));
-			rd->compute_list_dispatch_threads(compute_list, internal_size.x, internal_size.y, 1);
+		if (specular_emitters.is_valid()) {
+			for (uint32_t v = 0; v < view_count; v++) {
+				rd->texture_clear(specular_emitters, Color(0, 0, 0, 0), 0, 1, v * 2u + current_history_slot, 1);
+			}
 		}
-		rd->compute_list_end();
+		auto trace_specular = [&](HDDAGIShader::ScreenProbeMode p_mode, const RID *p_sets, const Size2i &p_size) {
+			RD::ComputeListID list = rd->compute_list_begin();
+			for (uint32_t v = 0; v < view_count; v++) {
+				specular_push_constant.base.view_index = v;
+				specular_push_constant.base.flags = specular_flags[v] | (specular_svgf_active && !specular_half_size ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_INTERLEAVED_SPECULAR) : 0u);
+				specular_push_constant.eye_offset_exposure[0] = camera->view_eye_offset[v].x;
+				specular_push_constant.eye_offset_exposure[1] = camera->view_eye_offset[v].y;
+				specular_push_constant.eye_offset_exposure[2] = camera->view_eye_offset[v].z;
+				rd->compute_list_bind_compute_pipeline(list, probe_pipelines[p_mode]);
+				rd->compute_list_bind_uniform_set(list, p_sets[v], 0);
+				rd->compute_list_bind_uniform_set(list, specular_trace_sky_sets[v], 1);
+				rd->compute_list_set_push_constant(list, &specular_push_constant, sizeof(specular_push_constant));
+				rd->compute_list_dispatch_threads(list, p_size.x, p_size.y, 1);
+			}
+			rd->compute_list_end();
+		};
+		trace_specular(specular_trace_mode, specular_trace_sets, specular_size);
 		RENDER_TIMESTAMP("HDDAGI GGX Trace End");
 		bool specular_svgf_succeeded[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 		bool specular_svgf_failed = false;
@@ -986,9 +1038,11 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 				frame.previous_camera_transform = specular_history_valid ? hddagi->screen_probe_previous_cam_transform : camera->cam_transform;
 				frame.taa_jitter = camera->taa_jitter;
 				frame.previous_taa_jitter = specular_history_valid ? hddagi->screen_probe_previous_taa_jitter : camera->taa_jitter;
-				frame.size = internal_size;
+				frame.size = specular_size;
+				frame.resolution_shift = specular_half_size ? 1u : 0u;
 				frame.history_valid = specular_history_valid;
 				frame.specular = true;
+				frame.specular_checkerboard = specular_checkerboard;
 				frame.lights_changed = lights_changed;
 
 				HDDAGIScreenProbeSVGF::Resources resources;
@@ -1011,14 +1065,23 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		}
 
 		RENDER_TIMESTAMP("HDDAGI GGX Apply");
-		compute_list = rd->compute_list_begin();
+		if (specular_half_size) {
+			rd->texture_clear(retrace_queue, Color(0, 0, 0, 0), 0, 1, 0, view_count);
+		}
+		RD::ComputeListID compute_list = rd->compute_list_begin();
 		for (uint32_t v = 0; v < view_count; v++) {
-			rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_APPLY]);
+			specular_push_constant.base.view_index = v;
+			specular_push_constant.base.flags = specular_flags[v];
+			rd->compute_list_bind_compute_pipeline(compute_list, probe_pipelines[specular_apply_mode]);
 			rd->compute_list_bind_uniform_set(compute_list, specular_svgf_succeeded[v] ? specular_denoised_apply_sets[v] : specular_apply_sets[v], 0);
 			rd->compute_list_set_push_constant(compute_list, &specular_push_constant, sizeof(specular_push_constant));
 			rd->compute_list_dispatch_threads(compute_list, internal_size.x, internal_size.y, 1);
 		}
 		rd->compute_list_end();
+		if (specular_half_size) {
+			RENDER_TIMESTAMP("HDDAGI GGX Retrace");
+			trace_specular(HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_RETRACE, specular_retrace_sets, retrace_size);
+		}
 		rbgi->hddagi_specular_reflection_valid = true;
 		RENDER_TIMESTAMP("HDDAGI GGX End");
 		rd->draw_command_end_label();
@@ -1028,6 +1091,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	}
 
 	hddagi->screen_probe_history_initialized = true;
+	hddagi->screen_probe_emitters_written = specular_reflections && specular_emitters.is_valid();
 	hddagi->screen_probe_history_screen_size = internal_size;
 	hddagi->screen_probe_history_view_count = view_count;
 	hddagi->screen_probe_history_configuration = configuration;

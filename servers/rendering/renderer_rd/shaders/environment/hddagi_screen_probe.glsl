@@ -33,6 +33,8 @@
 #if defined(MODE_DIRECTIONAL_ADAPTIVE_MARK) || defined(MODE_DIRECTIONAL_ADAPTIVE_SPAWN)
 #define MODE_ADAPTIVE_PLACEMENT
 layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+#elif defined(MODE_SPECULAR_UPSCALE) && defined(SCREEN_PROBE_WIDE_UPSCALE)
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #else
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #endif
@@ -45,6 +47,10 @@ const uint SCREEN_PROBE_FLAG_SPECULAR_SCREEN_RADIANCE_VALID = 1u << 4u;
 const uint SCREEN_PROBE_DETAIL_TRACE_QUALITY_SHIFT = 7u;
 const uint SCREEN_PROBE_DETAIL_TRACE_QUALITY_MASK = 3u << SCREEN_PROBE_DETAIL_TRACE_QUALITY_SHIFT;
 const uint SCREEN_PROBE_FLAG_UNIFORM_PLACEMENT_JITTER = 1u << 9u;
+const uint SCREEN_PROBE_FLAG_INTERLEAVED_SPECULAR = 1u << 10u;
+const uint SCREEN_PROBE_FLAG_SPECULAR_CHECKERBOARD = 1u << 11u;
+const uint SCREEN_PROBE_FLAG_EMITTER_HISTORY_VALID = 1u << 12u;
+const int SCREEN_PROBE_EMITTER_TILE_SIZE = 16;
 const uint SCREEN_PROBE_DIRECTIONAL_ADAPTIVE_CANDIDATE_COUNT = 8u;
 const uint SCREEN_PROBE_DIRECTIONAL_ADAPTIVE_MAX_PER_TILE = 8u;
 const float SCREEN_PROBE_DIRECTIONAL_ADAPTIVE_SPAWN_COVERAGE = 0.01;
@@ -70,7 +76,7 @@ const float SCREEN_PROBE_DIRECTIONAL_RADIANCE_MAX = 10.0;
 layout(push_constant, std430) uniform Params {
 	ivec2 screen_size;
 	uint diffuse_shift;
-	uint pad;
+	uint specular_retrace_shift;
 
 	int probe_size;
 	uint view_index;
@@ -90,7 +96,6 @@ layout(push_constant, std430) uniform Params {
 	vec4 sky_color;
 
 #if defined(MODE_SPECULAR_TRACE) || defined(MODE_SPECULAR_APPLY)
-	vec4 specular_tuning;
 	vec4 specular_eye_offset_exposure;
 	vec4 specular_rigid_bounds;
 #endif
@@ -124,7 +129,7 @@ struct ScreenProbeSceneData {
 	vec4 short_range_ao; // Radius, intensity and temporal sampling flag.
 };
 
-#if defined(MODE_SURFACE) || defined(MODE_RESOLVE) || defined(MODE_ADAPTIVE_PLACEMENT) || defined(MODE_APPLY) || defined(MODE_SPECULAR_TRACE)
+#if defined(MODE_SURFACE) || defined(MODE_RESOLVE) || defined(MODE_ADAPTIVE_PLACEMENT) || defined(MODE_APPLY) || defined(MODE_SPECULAR_TRACE) || defined(MODE_SPECULAR_UPSCALE)
 #include "../voxel_gi_buffer_inc.glsl"
 layout(set = 0, binding = 31) uniform utexture2D receiver_flags_buffer;
 
@@ -141,6 +146,12 @@ layout(r32ui, set = 0, binding = 2) uniform coherent uimage2D reflection_output;
 layout(set = 0, binding = 3) uniform texture2D specular_normal_roughness_input;
 
 layout(rg8, set = 0, binding = 4) uniform restrict image2D reflection_blend;
+#ifdef MODE_SPECULAR_UPSCALE
+layout(set = 0, binding = 5) uniform texture2D specular_view_z_input;
+layout(set = 0, binding = 6) uniform texture2D specular_full_normal_roughness;
+layout(set = 0, binding = 7) uniform texture2D specular_full_depth;
+layout(r32ui, set = 0, binding = 8) uniform restrict uimage2D specular_retrace_queue;
+#endif
 #endif
 
 #ifdef MODE_SURFACE
@@ -183,6 +194,8 @@ layout(rgba32ui, set = 0, binding = 0) uniform restrict readonly uimage2D screen
 
 #if defined(MODE_DIRECTIONAL) || defined(MODE_SPECULAR_TRACE)
 layout(set = 0, binding = 5) uniform sampler linear_sampler;
+#endif
+#if defined(MODE_DIRECTIONAL) || defined(MODE_SPECULAR_TRACE) || defined(MODE_SPECULAR_UPSCALE)
 layout(set = 0, binding = 9, std140) uniform SceneDataBuffer {
 	ScreenProbeSceneData scene_data;
 };
@@ -196,13 +209,23 @@ layout(set = 0, binding = 11) uniform texture2D detail_normal_roughness_buffer;
 #endif
 
 #ifdef MODE_SPECULAR_TRACE
-layout(rgba16f, set = 0, binding = 1) uniform restrict writeonly image2D raw_radiance_output;
 layout(set = 0, binding = 12) uniform texture2D specular_depth_buffer;
 layout(set = 0, binding = 13) uniform texture2D specular_velocity_buffer;
+#ifdef MODE_SPECULAR_RETRACE
+layout(r32ui, set = 0, binding = 1) uniform restrict uimage2D reflection_output;
+layout(rg8, set = 0, binding = 14) uniform restrict image2D reflection_blend;
+layout(r32ui, set = 0, binding = 15) uniform restrict readonly uimage2D specular_retrace_queue;
+#else
+layout(rgba16f, set = 0, binding = 1) uniform restrict writeonly image2D raw_radiance_output;
 layout(rgba8, set = 0, binding = 14) uniform restrict writeonly image2D specular_normal_roughness_output;
 layout(r32f, set = 0, binding = 15) uniform restrict writeonly image2D specular_view_z_output;
+#endif
 layout(set = 0, binding = 16) uniform texture2D specular_screen_radiance_buffer;
 layout(set = 0, binding = 17) uniform texture2D specular_previous_depth_buffer;
+#ifdef MODE_SPECULAR_EMITTERS
+layout(r32ui, set = 0, binding = 18) uniform restrict readonly uimage2D specular_previous_emitters;
+layout(r32ui, set = 0, binding = 19) uniform restrict uimage2D specular_current_emitters;
+#endif
 #endif
 
 #ifdef MODE_DIRECTIONAL_REPROJECT
@@ -555,12 +578,15 @@ bool detail_trace_project(vec3 view_position, out vec3 r_screen_position) {
 	return !any(isnan(r_screen_position)) && !any(isinf(r_screen_position));
 }
 
+#endif
+
+#ifdef MODE_SPECULAR_TRACE
 bool detail_trace_load_view_position(ivec2 pixel, out vec3 r_view_position) {
 	if (any(lessThan(pixel, ivec2(0))) || any(greaterThanEqual(pixel, params.screen_size))) {
 		r_view_position = vec3(0.0);
 		return false;
 	}
-	float depth = texelFetch(sampler2D(detail_hiz_buffer, linear_sampler), pixel, 0).r;
+	float depth = texelFetch(sampler2D(specular_depth_buffer, linear_sampler), pixel, 0).r;
 	if (!(depth > 0.0)) {
 		r_view_position = vec3(0.0);
 		return false;
@@ -2224,8 +2250,12 @@ void main() {
 	directional_trace_main();
 #elif defined(MODE_DIRECTIONAL_ACCUMULATE)
 	directional_accumulate_main();
+#elif defined(MODE_SPECULAR_RETRACE)
+	specular_retrace_main();
 #elif defined(MODE_SPECULAR_TRACE)
 	specular_trace_main();
+#elif defined(MODE_SPECULAR_UPSCALE)
+	specular_upscale_main();
 #elif defined(MODE_SPECULAR_APPLY)
 	specular_apply_main();
 #elif defined(MODE_DIRECTIONAL_IRRADIANCE)

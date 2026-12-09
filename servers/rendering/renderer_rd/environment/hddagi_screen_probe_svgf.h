@@ -44,10 +44,11 @@ public:
 		Vector2 taa_jitter;
 		Vector2 previous_taa_jitter;
 		Size2i size;
-		uint32_t diffuse_shift = 0;
+		uint32_t resolution_shift = 0;
 		bool history_valid = false;
 		bool interleaved = false;
 		bool specular = false;
+		bool specular_checkerboard = false;
 		bool lights_changed = false;
 	};
 

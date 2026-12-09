@@ -533,7 +533,18 @@ bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origi
 	ivec3 read_cell = (hit_cell + hddagi.cascades[hit_cascade].region_world_offset * HDDAGI_REGION_SIZE) & (hddagi.grid_size - 1);
 	ivec3 texture_position = read_cell + ivec3(0, hddagi.grid_size.y * hit_cascade, 0);
 	vec3 light = hddagi_read_light(texture_position);
-	uint neighbour_bits = disoccluded ? 0u : load_voxel_neighbours(texture_position) & HDDAGI_LIGHT_CELL_NEIGHBOUR_MASK;
+	uint metadata = disoccluded ? 0u : load_voxel_neighbours(texture_position);
+	uint neighbour_bits = metadata & HDDAGI_LIGHT_CELL_NEIGHBOUR_MASK;
+#ifdef MODE_SPECULAR_EMITTERS
+	if ((metadata & HDDAGI_LIGHT_CELL_EMISSIVE_BIT) != 0u && reconnectable_endpoint) {
+		uvec3 emitter = uvec3((read_cell - hit_face) & (hddagi.grid_size - 1));
+		uint face = uint(2 * abs(hit_face.y) + 4 * abs(hit_face.z)) + uint(any(greaterThan(hit_face, ivec3(0))));
+		float intensity = max(light.x, max(light.y, light.z));
+		uint priority = uint(clamp(log2(max(intensity, 1e-6)) * 2.0 + 22.0, 1.0, 31.0));
+		uint key = emitter.x | (emitter.y << 7u) | (emitter.z << 14u) | (uint(hit_cascade) << 21u) | (face << 24u) | (priority << 27u);
+		imageAtomicMax(specular_current_emitters, origin_position / SCREEN_PROBE_EMITTER_TILE_SIZE, key);
+	}
+#endif
 	if (neighbour_bits != 0u) {
 		vec3 cell_delta = vec3(hit_cell) + 0.5 - (ray_position - hddagi.cascades[hit_cascade].position) * hddagi.cascades[hit_cascade].to_cell;
 		vec4 light_accumulator = vec4(light, 1.0) * hddagi_light_ray_weight(cell_delta, ray_direction);

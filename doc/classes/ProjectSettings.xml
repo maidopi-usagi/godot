@@ -3118,10 +3118,10 @@
 			Culls dynamic lights per voxel region when a cascade contains at least eight lights. The mask is rebuilt when the cascade moves or its dynamic light data changes.
 		</member>
 		<member name="rendering/global_illumination/hddagi/quality" type="int" setter="" getter="" default="1">
-			Controls diffuse screen probe sampling and filtering in Dynamic GI ([member Environment.dynamic_gi_enabled]). Resolutions are relative to the viewport's internal 3D resolution. Probe spacing and GGX reflection quality are unchanged.
-			[b]Performance[/b] ([code]0[/code]) computes diffuse lighting at one quarter of the width and height. With one candidate and sufficient temporal history, it interleaves probe directions across four frames.
-			[b]Balanced[/b] ([code]1[/code]) samples the full set of directions and computes diffuse lighting at half the width and height. Both reduced resolutions use depth and normals to reconstruct full-resolution lighting.
-			[b]Quality[/b] ([code]2[/code]) samples the full set of directions and computes diffuse lighting at full resolution. This preserves fine surface detail at a higher GPU and memory cost.
+			Controls diffuse screen probe sampling and filtering in Dynamic GI ([member Environment.dynamic_gi_enabled]) and the ray budget for [member rendering/global_illumination/hddagi/screen_probe_specular_reflections] with SVGF. Resolutions are relative to the viewport's internal 3D resolution. Probe spacing is unchanged.
+			[b]Performance[/b] ([code]0[/code]) computes diffuse lighting at one quarter of the width and height. With one candidate and sufficient temporal history, it interleaves probe directions across four frames. GGX reflections are traced and filtered at half the width and height, then upsampled using depth, normals and roughness. A limited number of full-resolution rays recover detail on smooth surfaces and at edges. Thin surfaces and sharp reflections may lose detail.
+			[b]Balanced[/b] ([code]1[/code]) samples the full set of probe directions and computes diffuse lighting at half the width and height. GGX reflections are also traced and filtered at half the width and height. Upscaling allows twice as many additional rays per tile as [b]Performance[/b] to recover smooth surfaces and edges. On rough surfaces, recently hit emissive voxels help guide reflection rays towards small bright surfaces.
+			[b]Quality[/b] ([code]2[/code]) samples the full set of probe directions and computes diffuse lighting and GGX reflections at full resolution. It uses the same emissive sampling as [b]Balanced[/b]. On rough surfaces, it traces two reflection rays per compatible 2×2 block in an alternating checkerboard pattern. This reduces noise at a higher GPU cost.
 		</member>
 		<member name="rendering/global_illumination/hddagi/reflection_half_resolution" type="bool" setter="" getter="" default="false">
 			Shares legacy HDDAGI reflection traces across continuous 2×2 surface blocks at the current GI resolution. Mirrors, silhouettes and roughness boundaries keep individual traces. Applies to full-trace reflection quality without VRS or mixed VoxelGI.
@@ -3145,7 +3145,7 @@
 			Places additional diffuse screen probes on surfaces poorly covered by the regular grid, such as geometry edges. This increases GPU time and memory usage.
 		</member>
 		<member name="rendering/global_illumination/hddagi/screen_probe_importance_sampling" type="bool" setter="" getter="" default="false">
-			Uses incoming radiance to importance sample high-contrast Directional Gather probes.
+			Uses incoming radiance to importance sample high-contrast Directional Gather probes. This only affects diffuse lighting. GGX reflections use their own sampling strategy.
 		</member>
 		<member name="rendering/global_illumination/hddagi/screen_probe_short_range_ao" type="bool" setter="" getter="" default="false">
 			Adds contact occlusion from nearby visible geometry to screen-probe indirect diffuse lighting after denoising. An active [member Environment.ssao_enabled] with positive intensity takes precedence.
@@ -3163,7 +3163,7 @@
 			Maximum effective frame count for per-pixel SVGF accumulation of GGX reflections, from 1 to 255.
 		</member>
 		<member name="rendering/global_illumination/hddagi/screen_probe_specular_reflections" type="bool" setter="" getter="" default="false">
-			Uses GGX-sampled reflections with SVGF when HDDAGI screen probes are enabled. Rays that miss use the HDDAGI voxels or the sky. Reflections fade to the environment or legacy HDDAGI reflection between roughness 0.30 and 0.40.
+			Uses GGX-sampled reflections across the full roughness range when HDDAGI screen probes are enabled. [member rendering/global_illumination/hddagi/quality] controls the reflection resolution and ray budget. [b]Performance[/b] and [b]Balanced[/b] trace one ray per 2×2 block and filter reflections at half resolution, with additional rays for smooth surfaces and edges during upscaling. [b]Quality[/b] filters at full resolution and traces per pixel on smooth surfaces. On rough surfaces, [b]Balanced[/b] and [b]Quality[/b] can use emissive voxels to guide reflection rays.
 		</member>
 		<member name="rendering/global_illumination/hddagi/screen_probe_uniform_placement_jitter" type="bool" setter="" getter="" default="true">
 			Offsets Directional Gather screen probes using an eight-frame sampling sequence.

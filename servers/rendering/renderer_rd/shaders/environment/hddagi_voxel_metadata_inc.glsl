@@ -7,6 +7,7 @@ const uint HDDAGI_LIGHT_CELL_NEIGHBOUR_MASK = (1u << 18u) - 1u;
 const uint HDDAGI_LIGHT_CELL_VALID_BIT = 1u << 18u;
 const uint HDDAGI_OCCLUSION_PATH_SHIFT = 19u;
 const uint HDDAGI_DISOCCLUSION_SHIFT = 22u;
+const uint HDDAGI_LIGHT_CELL_EMISSIVE_BIT = 1u << 28u;
 
 // Axis pairs follow the voxel metadata order: -X, +X, -Y, +Y, -Z, +Z.
 ivec3 hddagi_axis_direction(uint index) {

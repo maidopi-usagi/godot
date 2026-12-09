@@ -665,8 +665,9 @@ void main() {
 
 		if (index < params.maximum_light_cells) {
 			ivec3 metadata_pos = base_dst_pos + ivec3(0, params.grid_size.y * params.cascade, 0);
-			hddagi_voxel_data.cells[hddagi_voxel_index(metadata_pos)].y = (neighbour_voxels | HDDAGI_LIGHT_CELL_VALID_BIT) ^ HDDAGI_EMPTY_NEIGHBOURS;
 			emission_accum.rgb /= emission_accum.a;
+			uint emissive = any(greaterThan(emission_accum.rgb, vec3(0.0))) ? HDDAGI_LIGHT_CELL_EMISSIVE_BIT : 0u;
+			hddagi_voxel_data.cells[hddagi_voxel_index(metadata_pos)].y = (neighbour_voxels | HDDAGI_LIGHT_CELL_VALID_BIT | emissive) ^ HDDAGI_EMPTY_NEIGHBOURS;
 			dst_process_voxels.data[index].position = uint(pos.x | (pos.y << 7) | (pos.z << 14)) | PROCESS_STATIC_PENDING_BIT | PROCESS_DYNAMIC_PENDING_BIT;
 			uint albedo_norm = hddagi_pack_surface_albedo(albedo_accum, normal_accum);
 

@@ -61,6 +61,8 @@
 #define RB_TEX_HDDAGI_SPECULAR_NORMAL_ROUGHNESS SNAME("normal_roughness")
 #define RB_TEX_HDDAGI_SPECULAR_VIEW_Z SNAME("view_z")
 #define RB_TEX_HDDAGI_SPECULAR_DENOISED SNAME("denoised")
+#define RB_TEX_HDDAGI_SPECULAR_EMITTERS SNAME("emitters")
+#define RB_TEX_HDDAGI_SPECULAR_RETRACE SNAME("retrace")
 #define RB_SCOPE_HDDAGI_SCREEN_PROBE_DENOISER SNAME("hddagi_screen_probe_denoiser")
 
 #define RB_TEX_AMBIENT SNAME("ambient")
@@ -549,7 +551,10 @@ private:
 			SCREEN_PROBE_MODE_APPLY_AO,
 			SCREEN_PROBE_MODE_APPLY_SVGF_AO,
 			SCREEN_PROBE_MODE_SPECULAR_TRACE,
+			SCREEN_PROBE_MODE_SPECULAR_TRACE_EMITTERS,
 			SCREEN_PROBE_MODE_SPECULAR_APPLY,
+			SCREEN_PROBE_MODE_SPECULAR_UPSCALE,
+			SCREEN_PROBE_MODE_SPECULAR_RETRACE,
 			SCREEN_PROBE_MODE_ADAPTIVE_MARK,
 			SCREEN_PROBE_MODE_ADAPTIVE_SPAWN,
 			SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_ADAPTIVE,
@@ -572,11 +577,14 @@ private:
 				FLAG_DETAIL_TRACE_QUALITY_SHIFT = 7u,
 				FLAG_SPECULAR_SCREEN_RADIANCE_VALID = 1u << 4u,
 				FLAG_UNIFORM_PLACEMENT_JITTER = 1u << 9u,
+				FLAG_INTERLEAVED_SPECULAR = 1u << 10u,
+				FLAG_SPECULAR_CHECKERBOARD = 1u << 11u,
+				FLAG_EMITTER_HISTORY_VALID = 1u << 12u,
 			};
 
 			int32_t screen_size[2];
 			uint32_t diffuse_shift;
-			uint32_t pad;
+			uint32_t specular_retrace_shift;
 
 			int32_t probe_size;
 			uint32_t view_index;
@@ -599,7 +607,6 @@ private:
 		struct ScreenProbeSpecularPushConstant {
 			ScreenProbePushConstant base;
 
-			float tuning[4];
 			float eye_offset_exposure[4];
 			float rigid_bounds[4];
 		};
@@ -904,6 +911,7 @@ public:
 		uint32_t version = 0;
 		uint32_t render_pass = 0;
 		bool screen_probe_history_initialized = false;
+		bool screen_probe_emitters_written = false;
 		Size2i screen_probe_history_screen_size;
 		uint32_t screen_probe_history_view_count = 0;
 		uint32_t screen_probe_history_configuration = 0;
@@ -1118,7 +1126,7 @@ public:
 	Ref<HDDAGI> create_hddagi(RID p_env, const Vector3 &p_world_anchor, const Vector3 &p_planar_world_forward, float p_cascade_forward_offset, uint32_t p_requested_history_size);
 
 	void setup_voxel_gi_instances(RenderDataRD *p_render_data, Ref<RenderSceneBuffersRD> p_render_buffers, const Transform3D &p_transform, const PagedArray<RID> &p_voxel_gi_instances, uint32_t &r_voxel_gi_instances_used);
-	void process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddagi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices, uint32_t p_view_count, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_cam_transform, const PagedArray<RID> &p_voxel_gi_instances);
+	void process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddagi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices, uint32_t p_view_count, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_cam_transform, const PagedArray<RID> &p_voxel_gi_instances, bool p_screen_probe_reflections);
 	void process_hddagi_screen_probes(const RenderDataRD *p_render_data, const RID *p_normal_roughness_slices, const RID *p_receiver_flags_slices, const RID *p_hiz_slices, const RID *p_previous_screen_color_slices, const RID *p_previous_screen_depth_slices, bool p_previous_screen_color_valid, Size2i p_hiz_size, uint32_t p_hiz_mip_count, bool p_detail_trace, float p_exposure_normalization, float p_ibl_exposure_normalization, float p_normal_bias);
 	void disable_hddagi_screen_probes(Ref<RenderSceneBuffersRD> p_render_buffers);
 

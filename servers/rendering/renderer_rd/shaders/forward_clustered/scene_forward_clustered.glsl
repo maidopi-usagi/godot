@@ -2265,8 +2265,7 @@ void fragment_shader(in SceneData scene_data) {
 			// Apply fade when approaching 0.7 roughness to smoothen the harsh cutoff in the main SSR trace pass.
 			ssr *= smoothstep(0.0, 1.0, 1.0 - clamp((roughness - 0.6) / (0.7 - 0.6), 0.0, 1.0));
 			if (hddagi_unified_specular) {
-				const float unified_specular_authority = 1.0 - smoothstep(0.30, 0.40, roughness);
-				ssr *= 1.0 - hddagi_reflection_coverage * unified_specular_authority;
+				ssr *= 1.0 - hddagi_reflection_coverage;
 			}
 
 			// Alpha is premultiplied.

@@ -1713,8 +1713,13 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		_render_shadow_process();
 	}
 
+	const bool specular_requested = p_use_hddagi_screen_probes && GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_specular_reflections");
+	const bool use_screen_reflections = render_gi && specular_requested && rb->has_custom_data(RB_SCOPE_HDDAGI) && rb->has_custom_data(RB_SCOPE_GI) && p_render_data->voxel_gi_instances->size() == 0;
+	auto process_gi = [&](bool p_screen_reflections) {
+		gi.process_gi(rb, p_use_hddagi, p_normal_roughness_slices, p_voxel_gi_buffer_slices, p_render_data->scene_data->view_count, p_render_data->scene_data->view_projection, p_render_data->scene_data->view_eye_offset, p_render_data->scene_data->cam_transform, *p_render_data->voxel_gi_instances, p_screen_reflections);
+	};
 	if (render_gi) {
-		gi.process_gi(rb, p_use_hddagi, p_normal_roughness_slices, p_voxel_gi_buffer_slices, p_render_data->scene_data->view_count, p_render_data->scene_data->view_projection, p_render_data->scene_data->view_eye_offset, p_render_data->scene_data->cam_transform, *p_render_data->voxel_gi_instances);
+		process_gi(use_screen_reflections);
 	}
 
 	RID depth_pyramid_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
@@ -1722,7 +1727,6 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	uint32_t depth_pyramid_mip_count = 0;
 	bool depth_pyramid_is_built = false;
 	const bool screen_probe_detail_trace_requested = GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_detail_trace");
-	const bool specular_requested = p_use_hddagi_screen_probes && GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_specular_reflections");
 	RID previous_screen_color_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 	RID previous_screen_depth_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 	bool previous_screen_color_valid = false;
@@ -1767,6 +1771,12 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		}
 
 		gi.process_hddagi_screen_probes(p_render_data, p_normal_roughness_slices, p_voxel_gi_buffer_slices, depth_pyramid_is_built ? depth_pyramid_views : nullptr, previous_screen_color_views, previous_screen_depth_views, previous_screen_color_valid, depth_pyramid_size, depth_pyramid_mip_count, depth_pyramid_is_built && screen_probe_detail_trace_requested, exposure_normalization, ibl_exposure_normalization, environment_get_hddagi_screen_probe_normal_bias(p_render_data->environment));
+		if (use_screen_reflections) {
+			Ref<RendererRD::GI::RenderBuffersGI> rbgi = rb->get_custom_data(RB_SCOPE_GI);
+			if (!rbgi->hddagi_specular_reflection_valid) {
+				process_gi(false);
+			}
+		}
 	} else if (!p_render_data->reflection_probe.is_valid()) {
 		gi.disable_hddagi_screen_probes(rb);
 	}
