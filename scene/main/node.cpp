@@ -725,6 +725,10 @@ void Node::set_process_mode(ProcessMode p_mode) {
 }
 
 void Node::_propagate_pause_notification(bool p_enable) {
+	if (!is_inside_tree()) {
+		return;
+	}
+
 	bool prev_can_process = _can_process(!p_enable);
 	bool next_can_process = _can_process(p_enable);
 
