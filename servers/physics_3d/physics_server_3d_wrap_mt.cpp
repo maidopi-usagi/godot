@@ -109,6 +109,7 @@ void PhysicsServer3DWrapMT::finish() {
 		}
 		server_thread = Thread::MAIN_ID;
 	} else {
+		command_queue.flush_all();
 		physics_server_3d->finish();
 	}
 }
